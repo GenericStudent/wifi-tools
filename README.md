@@ -1,0 +1,172 @@
+# wifi-decrypt
+
+Decrypt a WPA/WPA2-PSK 802.11 capture with a known Wi-Fi passphrase and write a
+new pcap in which the protected data frames appear **decrypted, as if the
+network had never used encryption**. The SSID does not need to be known in
+advance — every SSID seen in the capture (plus any you name) is tried, and the
+one the passphrase matches is detected automatically from the EAPOL handshake.
+
+It is the batch-file equivalent of Wireshark's built-in `wpa-pwd` decryption:
+output decodes identically to Wireshark, frame for frame.
+
+## Why C + OpenSSL
+
+The only build and runtime dependency is **OpenSSL libcrypto** (plus pthreads),
+which is already present on essentially every Linux box. No package manager, no
+large toolchain, no vendored crates. libcrypto also gives hardware-accelerated
+AES/SHA, so the hot path is fast. The pcap/pcapng reader is custom (mmap'd), so
+libpcap is not needed either.
+
+Rust or Go would be pleasant but each pulls a few hundred MB of toolchain; that
+was explicitly not wanted here.
+
+## Build
+
+```sh
+make            # optimized, -march=native (this machine)
+make portable   # optimized, portable binary (no -march=native)
+make tsan       # ThreadSanitizer build, for development
+```
+
+Produces `./wifi-decrypt`. Needs `libcrypto` headers (`libssl-dev` /
+`openssl-devel`).
+
+## Usage
+
+```sh
+# Simplest: passphrase + capture. SSID auto-detected.
+wifi-decrypt -p 'mypassword' capture.pcap
+
+# Choose the output file
+wifi-decrypt -p 'mypassword' capture.pcapng -o clear.pcap
+
+# Keep only frames carrying IP (drop management, ARP, EAPOL, broadcast noise)
+wifi-decrypt -p 'mypassword' capture.pcap -I -o ip-only.pcap
+
+# Restrict / add candidate SSIDs (e.g. hidden SSID, or no beacon captured)
+wifi-decrypt -p 'mypassword' -s HomeNet -s OfficeNet capture.pcap
+
+# Use a raw 256-bit PMK instead of a passphrase
+wifi-decrypt -k 0a1b...<64 hex>... capture.pcap
+
+# List everything the key store has learned, by usefulness
+wifi-decrypt --keys
+```
+
+Default output is `<input>.dec.pcap`. Both classic **pcap** and **pcapng**
+inputs are accepted; output is always classic pcap with the same link-layer
+type (radiotap is preserved) and timestamp precision.
+
+Run `wifi-decrypt --help` for the full option list.
+
+### What you get
+
+* Protected **data** frames that could be decrypted are rewritten with the
+  Protected bit cleared, the cipher header (CCMP/TKIP IV) and trailing MIC/ICV
+  removed, and the FCS stripped (the radiotap FCS flag is cleared to match) —
+  so the payload starts cleanly at the LLC/SNAP header.
+* Everything else (beacons, EAPOL, management, control, and any frame that
+  could not be decrypted) passes through unchanged. Use `-d` to emit **only**
+  the frames that were decrypted.
+* Use `-I` / `--ip-only` to emit **only frames carrying IPv4/IPv6** — the
+  decrypted (or already-cleartext) payload must be an RFC1042/SNAP IP packet.
+  Management, control, ARP, EAPOL, STP and other non-IP frames are dropped. The
+  run reports a `written:` count. Combine with `-d` to keep only decrypted IP.
+
+Ciphers: **CCMP (AES)** and **TKIP**, pairwise and group. Mixed configurations
+(e.g. CCMP pairwise + TKIP group) are handled.
+
+## The key store — decrypt across captures
+
+Deriving a session key needs the EAPOL 4-way handshake. But once derived, the
+keys are remembered in a small binary store (default
+`~/.wifi-decrypt/keystore`, mode 0600) and reused on later runs:
+
+* **PMK** per SSID — skips the expensive PBKDF2 next time, and lets you decrypt
+  **without re-supplying the passphrase**.
+* **PTK** per (BSSID, station) and **GTK** per (BSSID, key-index) — if a later
+  capture has protected frames but no handshake, the stored session keys are
+  tried opportunistically. Every attempt is validated by the CCMP MIC / TKIP
+  ICV, so a stale key fails cleanly rather than producing garbage.
+
+This covers the case where the handshake was captured once and the same
+association keeps going in later captures. After a station reconnects it
+re-runs the handshake, so a fresh handshake must be captured — but then only
+the stored **PMK** is needed, never the passphrase again.
+
+The store is:
+
+* **binary and fixed-record**, loaded straight into memory; CRC32-checked. A
+  corrupt or wrong-version file is moved aside (`keystore.corrupt-<time>`) and a
+  fresh one started — a bad store never blocks decryption.
+* **self-maintaining**: every run merges new keys, sums decrypt counts, and
+  runs cleanup (see below) before saving atomically (temp + fsync + rename,
+  under `flock`).
+
+Store commands:
+
+```sh
+wifi-decrypt --keys            # table sorted by decrypt count (most useful first)
+wifi-decrypt --keys=csv        # same, machine-readable
+wifi-decrypt --purge-unused    # drop keys that never decrypted anything
+wifi-decrypt --purge-older 30  # drop keys unused for 30 days (PMKs included)
+wifi-decrypt --forget Coherer  # drop by SSID, BSSID, or station MAC
+wifi-decrypt --purge-all       # delete the store
+wifi-decrypt --no-store ...    # ignore the store entirely for this run
+wifi-decrypt --dry-run ...     # show what a purge would do, change nothing
+```
+
+Automatic cleanup each run (tunable): duplicate keys are merged, session keys
+unused for `--max-age` days (default 90) expire, and at most `--max-per-pair`
+PTKs per station are kept (default 4). PMKs never auto-expire — they stay valid
+as long as the passphrase does.
+
+## Performance
+
+* Multithreaded (`-j N`, default = all cores). Pass 1 scans headers and
+  collects the handshake sequentially; the bulk decryption is split into ~4 MiB
+  chunks processed in parallel, each thread with its own cipher context and
+  output buffer. Output is written in input order, so it is **byte-identical for
+  any `-j`** (verified) and race-free (verified under ThreadSanitizer).
+* Chunks are processed and written in waves, bounding extra memory to roughly
+  `2 × threads × 4 MiB` regardless of capture size.
+* Roughly **1 GB/s** on a 4-core desktop (CCMP, AES-NI).
+
+## Reporting
+
+To stderr: the networks seen (BSSID, SSID, cipher, WPA3 flagged), handshake
+status, and frame counts (total / protected / decrypted / failed /
+passthrough). Clear warnings are printed when:
+
+* no EAPOL handshake was observed (can't derive keys);
+* a handshake was seen but the MIC didn't verify for any candidate SSID
+  (wrong passphrase);
+* a WPA3-SAE network is present (a passphrase alone cannot decrypt it).
+
+Exit status is non-zero when nothing could be decrypted.
+
+## Scope / limitations
+
+* **In**: WPA/WPA2 **Personal (PSK)**, CCMP and TKIP, pcap & pcapng, radiotap /
+  raw-802.11 / PPI / Prism link layers.
+* **Out**: WPA3-SAE, WPA/WPA2-Enterprise (802.1X — no PSK), GCMP-256, and
+  802.11w protected management frames. These are detected and reported, not
+  silently mis-handled.
+* A stored PTK only applies while the station's association lasts (see above).
+
+## How it works (brief)
+
+1. **Scan** (pass 1): walk records, map BSSID→SSID from beacons/probe/assoc and
+   RSN/WPA IEs, and copy out the EAPOL-Key frames.
+2. **Keys**: PBKDF2 each candidate SSID→PMK (parallel, cached in the store);
+   from each 4-way handshake derive the PTK (PRF-SHA1 / KDF-SHA256) and verify
+   the EAPOL MIC (HMAC-MD5 / HMAC-SHA1 / AES-CMAC by key-descriptor version) —
+   a MIC match confirms both the passphrase and the SSID. Unwrap the GTK from
+   message 3 (AES key-unwrap or RC4).
+3. **Decrypt** (pass 2, parallel): for each protected data frame pick the PTK
+   (unicast) or GTK (group) and run CCMP (AES-CCM) or TKIP (per-packet key mix +
+   RC4 + ICV), validated by the MIC/ICV, then rewrite the frame in the clear.
+
+Files: `crypto.c/.h` (key derivation + ciphers over libcrypto),
+`store.c/.h` (binary key store), `wifi-decrypt.c` (I/O, 802.11 parsing,
+handshake, threading, CLI).
