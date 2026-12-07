@@ -1,3 +1,17 @@
+# wifi toolkit: wifi-decrypt + wifi-collector
+
+Two programs sharing one set of modules (`crypto`, `store`, `dot11`):
+
+* **`wifi-decrypt`** — offline: decrypt a capture with a known passphrase.
+* **`wifi-collector`** — live: capture from a monitor interface, alert on EAPOL
+  handshakes, recover the passphrase from wordlists/patterns, and write the
+  decrypted traffic to hourly-rotated pcaps with a full-screen TUI.
+
+Both reuse the same binary key store, so a passphrase/PMK recovered by the
+collector is immediately usable by `wifi-decrypt`, and vice versa.
+
+---
+
 # wifi-decrypt
 
 Decrypt a WPA/WPA2-PSK 802.11 capture with a known Wi-Fi passphrase and write a
@@ -168,5 +182,80 @@ Exit status is non-zero when nothing could be decrypted.
    RC4 + ICV), validated by the MIC/ICV, then rewrite the frame in the clear.
 
 Files: `crypto.c/.h` (key derivation + ciphers over libcrypto),
-`store.c/.h` (binary key store), `wifi-decrypt.c` (I/O, 802.11 parsing,
-handshake, threading, CLI).
+`store.c/.h` (binary key store), `dot11.c/.h` (shared 802.11/radiotap parsing
+and frame ciphers), `wifi-decrypt.c` (I/O, handshake, threading, CLI).
+
+---
+
+# wifi-collector
+
+Live WLAN collector for **authorised** monitoring (your own lab, a permissioned
+engagement, research/CTF). It captures 802.11 frames, raises a major alert on
+every EAPOL 4-way handshake, recovers the passphrase by dictionary/pattern
+attack, decrypts the traffic, and shows it all in a TUI.
+
+```
+wifi-collector -L                                               # list Wi-Fi interfaces
+wifi-collector -i mon0 -W /usr/share/wordlists -w captures      # live
+wifi-collector -r capture.pcap -W ./lists --no-tui              # replay (testing)
+```
+
+First, find a usable interface with `-L` / `--list-interfaces`, which prints each
+Wi-Fi PHY, the interfaces on it, whether it supports **monitor mode**, and the
+bands/channels it can operate on (queried directly over nl80211 generic netlink
+— no `iw` or libnl dependency; falls back to a sysfs listing if netlink is
+unavailable):
+
+```
+$ wifi-collector -L
+phy0  driver=iwlwifi  monitor=yes
+    interfaces: wlp2s0 (managed)
+    2.4 GHz  ch 1-13  (2412-2472 MHz, 13 channels)
+    5 GHz    ch 36,40,44,...,165  (5180-5825 MHz, 25 channels)
+```
+
+The collector **switches the interface into monitor mode itself** and restores
+its previous mode on exit (it does this over nl80211, the same way `iw` would —
+needs root / `CAP_NET_ADMIN`). If the interface was already in monitor mode it
+is left as-is. So just point it at a managed interface:
+
+```sh
+sudo ./wifi-collector -i wlp2s0 -W /usr/share/wordlists
+```
+
+What it does:
+
+* **Sets up the interface** — switches it into monitor mode over nl80211 before
+  capture and restores its previous mode on exit (skipped if it was already in
+  monitor mode, or for `-r` replay).
+* **Captures** from the interface via a raw `AF_PACKET` socket (radiotap /
+  raw-802.11 / Prism), or replays a classic pcap with `-r` (for testing).
+* **Alerts** — a bright banner + log line the moment a complete EAPOL 4-way
+  handshake is observed for any BSSID/station.
+* **Recovers keys** — each captured handshake is run, across a cracker thread
+  pool (`-j`), against: (1) PMKs already in the shared store (instant, no
+  cracking); (2) a built-in list of the most common Wi-Fi passphrases, most
+  likely first; (3) every file in the `-W` wordlist directory, streamed. The
+  recovered PMK and session keys are written to the shared store.
+* **Decrypts + writes** — decrypted data frames are written to
+  `-w <dir>/wifi-<timestamp>.pcap`, **rotated every hour** (`--rotate S`).
+  Protected frames seen *before* the key is recovered are buffered and
+  retro-decrypted the instant the crack lands, so nothing between the handshake
+  and the crack is lost (buffer capped, oldest dropped under pressure).
+* **TUI** — full-screen live view: per-BSSID SSID, cipher, handshake/key state
+  and beacon/encrypted/decrypted counts; a crack-progress line; the alert
+  banner; and a scrolling event log. Press `q` to quit (also handles SIGINT).
+
+Options: `-L`/`--list-interfaces` (show Wi-Fi interfaces, monitor support and
+bands/channels, then exit), `-i` iface, `-r` pcap, `-W` wordlist dir, `-w` out dir, `--rotate S`,
+`--patterns-only`, `--no-patterns`, `--store PATH` / `--no-store`, `-j N`,
+`--no-tui`, `--speed X` (replay pacing). See `wifi-collector --help`.
+
+Threading: a capture thread feeds a bounded ring; one processor thread parses,
+decrypts and writes (single writer → ordered output); `-j` cracker threads
+split the candidate space of the current handshake. Verified race-free under
+ThreadSanitizer.
+
+Same scope limits as `wifi-decrypt` (WPA/WPA2-PSK, CCMP/TKIP; no WPA3-SAE,
+Enterprise, GCMP or management-frame protection). **Use only on networks you
+own or are authorised to test.**

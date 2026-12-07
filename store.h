@@ -2,8 +2,10 @@
  *
  * Holds PMKs (per SSID), PTKs (per BSSID+STA) and GTKs (per BSSID+key index)
  * so that later captures can be decrypted opportunistically without the
- * passphrase or a fresh handshake. Fixed-size little-endian records; the whole
- * body is CRC32-checked. See the plan for the rationale.
+ * passphrase or a fresh handshake. It also holds captured but not-yet-cracked
+ * 4-way handshakes (HS) so they can be attacked later with wifi-decrypt
+ * --crack. Fixed-size little-endian records; the whole body is CRC32-checked.
+ * See the plan for the rationale.
  */
 #ifndef WD_STORE_H
 #define WD_STORE_H
@@ -13,6 +15,10 @@
 
 #define WD_STORE_MAGIC 0x534B4457u  /* "WDKS" little-endian */
 #define WD_STORE_VERSION 1
+
+/* Max EAPOL-Key frame bytes stored per handshake (M2/M4 are well under this). */
+#define WD_HS_EAPOL_MAX 256
+#define WD_HS_SOLVED 0x01           /* flags bit: passphrase/PMK recovered */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -26,8 +32,9 @@ typedef struct {
     uint64_t created;      /* unix time first created */
     uint64_t updated;      /* unix time last written */
     uint32_t body_crc;     /* crc32 over all records */
-    uint8_t  pad[28];
-} wd_store_hdr;            /* 64 bytes */
+    uint32_t n_hs;         /* handshake records; carved from old pad, 0 in v1 */
+    uint8_t  pad[24];
+} wd_store_hdr;            /* unchanged size; n_hs reads 0 from pre-HS files */
 
 typedef struct {
     uint8_t  bssid[6];
@@ -82,6 +89,26 @@ typedef struct {
     uint64_t created;
     uint64_t last_used;
 } wd_gtk_rec;             /* 80 bytes */
+
+typedef struct {
+    uint8_t  bssid[6];     /* AA / authenticator */
+    uint8_t  sta[6];       /* SPA / supplicant */
+    uint8_t  ssid[32];
+    uint8_t  ssid_len;
+    uint8_t  akm;
+    uint8_t  ver;          /* EAPOL key-descriptor version -> MIC algorithm */
+    uint8_t  flags;        /* WD_HS_SOLVED */
+    uint8_t  anonce[32];
+    uint8_t  snonce[32];
+    uint8_t  mic[16];      /* captured MIC to match */
+    uint16_t eapol_len;    /* bytes of eapol[] in use */
+    uint8_t  pad[6];
+    uint8_t  eapol[WD_HS_EAPOL_MAX];  /* EAPOL-Key frame, MIC field zeroed */
+    uint64_t first_seen;
+    uint64_t last_seen;
+    uint64_t created;
+    uint64_t tries;        /* candidates tried so far (informational) */
+} wd_hs_rec;
 #pragma pack(pop)
 
 typedef struct {
@@ -94,9 +121,10 @@ typedef struct {
     wd_pmk_rec *pmk; uint32_t n_pmk, cap_pmk;
     wd_ptk_rec *ptk; uint32_t n_ptk, cap_ptk;
     wd_gtk_rec *gtk; uint32_t n_gtk, cap_gtk;
+    wd_hs_rec  *hs;  uint32_t n_hs,  cap_hs;
 
     /* bookkeeping for the end-of-run summary */
-    uint32_t added_pmk, added_ptk, added_gtk, merged, expired;
+    uint32_t added_pmk, added_ptk, added_gtk, added_hs, merged, expired;
 } wd_store;
 
 /* Resolve the default path (~/.wifi-decrypt/keystore) when path is NULL. */
@@ -119,6 +147,18 @@ wd_ptk_rec *wd_store_put_ptk(wd_store *s, const uint8_t bssid[6],
                              const uint8_t *tk, uint8_t verified);
 wd_gtk_rec *wd_store_put_gtk(wd_store *s, const uint8_t bssid[6], uint8_t idx,
                              uint8_t cipher, const uint8_t *gtk, uint8_t gtk_len);
+
+/* Store a captured 4-way handshake for later cracking. Deduplicated by
+ * (bssid, sta, anonce, snonce). eapol is the EAPOL-Key frame with its MIC
+ * field already zeroed. Returns NULL if eapol_len > WD_HS_EAPOL_MAX. If a
+ * matching record exists, a non-empty ssid refreshes its (possibly unknown)
+ * SSID. */
+wd_hs_rec *wd_store_put_hs(wd_store *s, const uint8_t bssid[6], const uint8_t sta[6],
+                           const uint8_t *ssid, uint8_t ssid_len,
+                           uint8_t akm, uint8_t ver,
+                           const uint8_t anonce[32], const uint8_t snonce[32],
+                           const uint8_t mic[16],
+                           const uint8_t *eapol, uint16_t eapol_len);
 
 /* Lookups. Return NULL if absent. */
 wd_pmk_rec *wd_store_find_pmk(wd_store *s, const uint8_t *ssid, uint8_t ssid_len);

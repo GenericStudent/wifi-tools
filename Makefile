@@ -2,27 +2,34 @@
 # Only dependency: OpenSSL libcrypto (and pthreads). No external toolchain.
 
 CC      ?= cc
-SRC      = wifi-decrypt.c crypto.c store.c
+COMMON   = crypto.c store.c dot11.c
+# netlink80211.c (nl80211 interface listing) is used only by wifi-collector.
+COLL_SRC = netlink80211.c
+HDRS     = crypto.h store.h dot11.h netlink80211.h
 WARN     = -Wall -Wextra -Wno-deprecated-declarations
 # OpenSSL 3.0 marks the low-level HMAC/RC4/CMAC APIs deprecated; we use them
 # deliberately, so silence just that class of warning.
 CFLAGS  ?= -O3 -flto $(WARN)
 LDLIBS   = -lcrypto -lpthread
-BIN      = wifi-decrypt
+BINS     = wifi-decrypt wifi-collector
 
 .PHONY: all portable tsan clean
 all: CFLAGS += -march=native
-all: $(BIN)
+all: $(BINS)
 
-# Build without -march=native for distributing a portable binary.
-portable: $(BIN)
+# Build without -march=native for distributing portable binaries.
+portable: $(BINS)
 
-$(BIN): $(SRC) crypto.h store.h
-	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
+wifi-decrypt: wifi-decrypt.c $(COMMON) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ wifi-decrypt.c $(COMMON) $(LDLIBS)
 
-# ThreadSanitizer build for verifying the decrypt pass has no data races.
-tsan: $(SRC) crypto.h store.h
-	$(CC) -O1 -g -fsanitize=thread $(WARN) -o $(BIN).tsan $(SRC) $(LDLIBS)
+wifi-collector: wifi-collector.c $(COMMON) $(COLL_SRC) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ wifi-collector.c $(COMMON) $(COLL_SRC) $(LDLIBS)
+
+# ThreadSanitizer builds for verifying there are no data races.
+tsan: wifi-decrypt.c wifi-collector.c $(COMMON) $(COLL_SRC) $(HDRS)
+	$(CC) -O1 -g -fsanitize=thread $(WARN) -o wifi-decrypt.tsan wifi-decrypt.c $(COMMON) $(LDLIBS)
+	$(CC) -O1 -g -fsanitize=thread $(WARN) -o wifi-collector.tsan wifi-collector.c $(COMMON) $(COLL_SRC) $(LDLIBS)
 
 clean:
-	rm -f $(BIN) $(BIN).tsan
+	rm -f $(BINS) wifi-decrypt.tsan wifi-collector.tsan

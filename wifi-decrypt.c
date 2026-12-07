@@ -10,6 +10,9 @@
 #define _GNU_SOURCE
 #include "crypto.h"
 #include "store.h"
+#include "dot11.h"
+#include "crack.h"
+#include <dirent.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,18 +27,8 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-/* ================================================================== */
-/* little-endian / big-endian helpers                                 */
-/* ================================================================== */
-static inline uint16_t rd16le(const uint8_t *p){return (uint16_t)(p[0]|(p[1]<<8));}
-static inline uint32_t rd32le(const uint8_t *p){return (uint32_t)(p[0]|(p[1]<<8)|(p[2]<<16)|((uint32_t)p[3]<<24));}
-static inline uint16_t rd16be(const uint8_t *p){return (uint16_t)((p[0]<<8)|p[1]);}
-static inline uint32_t rd32be(const uint8_t *p){return (uint32_t)(((uint32_t)p[0]<<24)|(p[1]<<16)|(p[2]<<8)|p[3]);}
-
-/* ================================================================== */
-/* link types                                                         */
-/* ================================================================== */
-enum { DLT_IEEE802_11 = 105, DLT_PRISM = 119, DLT_RADIOTAP = 127, DLT_PPI = 192 };
+/* Byte readers, DLT values, dot11_t and the 802.11 parsing/crypto helpers all
+ * come from the shared dot11 module. */
 
 /* ================================================================== */
 /* globals / options                                                  */
@@ -59,6 +52,14 @@ typedef struct {
     int   act_keys, act_keys_csv, act_purge_unused, act_purge_all;
     int   act_purge_older_days; int act_purge_older;
     const char *act_forget;
+    /* --crack */
+    int   act_crack;
+    int   no_patterns;              /* --no-patterns */
+    const char *mask;               /* --mask */
+    const char *cs[4];              /* -1.. -4 custom charsets */
+    const char *wl[64];  int n_wl;  /* -W wordlist files/dirs */
+    const char *rulefiles[32]; int n_rulefiles;  /* --rules */
+    const char *pcaps[64]; int n_pcaps;           /* positional pcaps for --crack */
 } opts_t;
 
 static opts_t opt = {
@@ -310,108 +311,8 @@ static int iter_next(iter_t *it, rec_t *r)
 { return it->c->is_ng ? pcapng_next(it, r) : pcap_next(it, r); }
 
 /* ================================================================== */
-/* radiotap / PPI / prism: strip to the 802.11 MPDU                   */
-/* ================================================================== */
-/* Returns offset of the 802.11 header within pkt, sets *fcs (1 if trailing FCS
- * present) and *flags_off (offset of radiotap Flags byte, or -1). */
-static int l2_offset(int linktype, const uint8_t *pkt, uint32_t caplen,
-                     int *fcs, int *flags_off)
-{
-    *fcs = 0; *flags_off = -1;
-    if (linktype == DLT_IEEE802_11) return 0;
-    if (linktype == DLT_RADIOTAP) {
-        if (caplen < 8) return -1;
-        uint16_t rtlen = rd16le(pkt + 2);
-        if (rtlen > caplen) return -1;
-        /* walk present bitmaps */
-        size_t pres_off = 4; uint32_t present;
-        int words = 0;
-        do { present = rd32le(pkt + pres_off); pres_off += 4; words++; }
-        while ((present & 0x80000000u) && pres_off + 4 <= rtlen && words < 16);
-        /* first present word again for field decode */
-        uint32_t p0 = rd32le(pkt + 4);
-        size_t foff = pres_off;
-        /* bit0 TSFT: align8 size8 */
-        if (p0 & (1u << 0)) { foff = (foff + 7) & ~(size_t)7; foff += 8; }
-        /* bit1 Flags: align1 size1 */
-        if (p0 & (1u << 1)) {
-            if (foff < rtlen) {
-                *flags_off = (int)foff;
-                if (pkt[foff] & 0x10) *fcs = 1;
-            }
-        }
-        return (int)rtlen;
-    }
-    if (linktype == DLT_PPI) {
-        if (caplen < 8) return -1;
-        uint16_t len = rd16le(pkt + 2);
-        if (len > caplen) return -1;
-        return len;                      /* FCS unknown; assume none */
-    }
-    if (linktype == DLT_PRISM) {
-        if (caplen < 4) return -1;
-        /* prism header length at offset 4 (msgcode,msglen) - msglen is total */
-        uint32_t msglen = rd32le(pkt + 4);
-        if (msglen >= caplen || msglen < 8) return 144; /* common fixed size */
-        return (int)msglen;
-    }
-    return -1;
-}
-
-/* ================================================================== */
-/* 802.11 header parsing                                              */
-/* ================================================================== */
-typedef struct {
-    int type, subtype, tods, fromds, protected_, order, qos;
-    int tid, hdrlen;
-    const uint8_t *a1, *a2, *a3, *a4;
-} dot11_t;
-
-static int parse_dot11(const uint8_t *f, uint32_t len, dot11_t *h)
-{
-    if (len < 24) return -1;
-    memset(h, 0, sizeof(*h));
-    uint8_t fc0 = f[0], fc1 = f[1];
-    h->type = (fc0 >> 2) & 3; h->subtype = (fc0 >> 4) & 0xf;
-    h->tods = fc1 & 1; h->fromds = (fc1 >> 1) & 1;
-    h->protected_ = (fc1 >> 6) & 1; h->order = (fc1 >> 7) & 1;
-    h->hdrlen = 24; h->a1 = f + 4; h->a2 = f + 10; h->a3 = f + 16;
-    if (h->tods && h->fromds) { if (len < 30) return -1; h->a4 = f + 24; h->hdrlen = 30; }
-    if (h->type == 2 && (h->subtype & 0x08)) {           /* QoS data */
-        if ((uint32_t)h->hdrlen + 2 > len) return -1;
-        h->qos = 1; h->tid = f[h->hdrlen] & 0x0f;
-        h->hdrlen += 2;
-        if (h->order) h->hdrlen += 4;                    /* HT control */
-    }
-    return 0;
-}
-
-/* ================================================================== */
 /* management-frame SSID / RSN parsing                                */
 /* ================================================================== */
-static void parse_rsn(netinfo_t *ni, const uint8_t *ie, int len, int is_wpa1)
-{
-    /* RSN IE body (after id/len), or WPA IE body (after OUI+type) */
-    int o = 0;
-    if (len < 2) return;
-    o += 2;                                              /* version */
-    if (o + 4 > len) return;
-    /* group cipher */
-    ni->group = ie[o + 3]; o += 4;
-    if (o + 2 > len) return;
-    int pwc = rd16le(ie + o); o += 2;
-    if (pwc >= 1 && o + 4 <= len) ni->pairwise = ie[o + 3];
-    o += 4 * pwc;
-    if (o + 2 > len) return;
-    int akmc = rd16le(ie + o); o += 2;
-    for (int i = 0; i < akmc && o + 4 <= len; i++, o += 4) {
-        uint8_t t = ie[o + 3];
-        if (t == 8 || t == 9) ni->sae = 1;               /* SAE */
-        else ni->akm = t;
-    }
-    (void)is_wpa1;
-}
-
 static void handle_mgmt_ssid(const dot11_t *h, const uint8_t *f, uint32_t flen)
 {
     /* subtype: 8 beacon, 5 probe resp, 0/2 assoc/reassoc req, 1/3 resp */
@@ -434,11 +335,14 @@ static void handle_mgmt_ssid(const dot11_t *h, const uint8_t *f, uint32_t flen)
                 memcpy(ni->ssid, data, ln); ni->ssid_len = ln;
             }
         } else if (id == 48) {                           /* RSN IE (WPA2) */
-            parse_rsn(ni, data, ln, 0);
+            rsn_info_t ri = { ni->akm, ni->pairwise, ni->group, ni->sae };
+            dot11_parse_rsn(&ri, data, ln, 0);
+            ni->akm = ri.akm; ni->pairwise = ri.pairwise; ni->group = ri.group; ni->sae = ri.sae;
         } else if (id == 221 && ln >= 4 && data[0]==0x00 && data[1]==0x50 &&
                    data[2]==0xf2 && data[3]==0x01) {     /* WPA1 vendor IE */
-            parse_rsn(ni, data + 4, ln - 4, 1);
-            if (ni->pairwise == 0) ni->pairwise = 2;     /* WPA1 default TKIP */
+            rsn_info_t ri = { ni->akm, ni->pairwise, ni->group, ni->sae };
+            dot11_parse_rsn(&ri, data + 4, ln - 4, 1);
+            ni->akm = ri.akm; ni->pairwise = ri.pairwise; ni->group = ri.group; ni->sae = ri.sae;
         }
         off += 2 + ln;
     }
@@ -448,110 +352,44 @@ static void handle_mgmt_ssid(const dot11_t *h, const uint8_t *f, uint32_t flen)
 /* ================================================================== */
 /* EAPOL handshake handling (collection phase)                        */
 /* ================================================================== */
-static const uint8_t *find_eapol(const uint8_t *f, int hdrlen, uint32_t flen, uint32_t *elen)
+/* Decode an EAPOL-Key frame during collection, via the shared parser. */
+static void handle_eapol(const dot11_t *h, const uint8_t *f, uint32_t flen)
 {
-    /* LLC/SNAP: aa aa 03 00 00 00 <ethertype(2)> */
-    uint32_t o = hdrlen;
-    if (o + 8 > flen) return NULL;
-    if (!(f[o]==0xaa && f[o+1]==0xaa && f[o+2]==0x03 &&
-          f[o+3]==0 && f[o+4]==0 && f[o+5]==0)) return NULL;
-    uint16_t eth = rd16be(f + o + 6);
-    if (eth != 0x888e) return NULL;
-    *elen = flen - (o + 8);
-    return f + o + 8;
-}
-
-/* Decode an EAPOL-Key frame during collection. */
-static void handle_eapol(const dot11_t *h, const uint8_t *f, uint32_t flen,
-                         uint8_t *scratch /* caller buffer >= flen */)
-{
-    uint32_t elen;
-    const uint8_t *e = find_eapol(f, h->hdrlen, flen, &elen);
-    if (!e || elen < 95) return;
-    if (e[1] != 3) return;                               /* EAPOL type 3 = Key */
-    uint32_t body = rd16be(e + 2);
-    if (4 + body > elen) body = elen - 4;
-    const uint8_t *k = e + 4;                            /* key descriptor */
-    /* layout: type(1) keyinfo(2) keylen(2) replay(8) nonce(32) iv(16)
-       rsc(8) id(8) mic(16) datalen(2) data(datalen) */
-    uint16_t kinfo = rd16be(k + 1);
-    int ver = kinfo & 0x07;
-    int pairwise = (kinfo >> 3) & 1;
-    int install = (kinfo >> 6) & 1;
-    int ack = (kinfo >> 7) & 1;
-    int mic = (kinfo >> 8) & 1;
-    const uint8_t *nonce = k + 13;
-    const uint8_t *key_iv = k + 45;
-    const uint8_t *keymic = k + 77;
-    uint16_t dlen = rd16be(k + 93);
-    const uint8_t *kdata = k + 95;
-    if (95u + dlen > body) dlen = (body > 95) ? body - 95 : 0;
+    eapol_key_t ek;
+    if (dot11_parse_eapol(f, h->hdrlen, flen, &ek) != 0 || !ek.pairwise) return;
 
     /* BSSID is the AP; for pairwise msgs ack=1 comes from AP */
     uint8_t bssid[6], sta[6];
-    if (ack) { memcpy(bssid, h->a2, 6); memcpy(sta, h->a1, 6); }   /* AP->STA */
-    else     { memcpy(bssid, h->a1, 6); memcpy(sta, h->a2, 6); }   /* STA->AP */
-
-    if (!pairwise) return;                               /* ignore group handshake here */
+    if (ek.ack) { memcpy(bssid, h->a2, 6); memcpy(sta, h->a1, 6); }   /* AP->STA */
+    else        { memcpy(bssid, h->a1, 6); memcpy(sta, h->a2, 6); }   /* STA->AP */
 
     hs_t *hs = hs_get(bssid, sta);
     if (!hs) return;
-    hs->key_desc_ver = ver;
+    hs->key_desc_ver = ek.ver;
 
-    if (ack && !mic) {                                   /* M1: ANonce */
-        memcpy(hs->anonce, nonce, 32); hs->have_anonce = 1;
-    } else if (!ack && mic && !install) {                /* M2 or M4 */
-        if (dlen > 0) { memcpy(hs->snonce, nonce, 32); hs->have_snonce = 1; }
-        /* capture MIC frame (prefer first MIC frame = M2) */
-        if (!hs->have_mic) {
-            size_t eapol_total = 4 + body;
-            if (!hs->mic_frame) hs->mic_frame = malloc(eapol_total);
-            memcpy(hs->mic_frame, e, eapol_total);
-            hs->mic_len = eapol_total;
-            memcpy(hs->mic, keymic, 16);
-            /* zero MIC field in the stored copy */
-            memset(hs->mic_frame + (keymic - e), 0, 16);
+    if (ek.ack && !ek.mic) {                             /* M1: ANonce */
+        memcpy(hs->anonce, ek.nonce, 32); hs->have_anonce = 1;
+    } else if (!ek.ack && ek.mic && !ek.install) {       /* M2 or M4 */
+        if (ek.keydata_len > 0) { memcpy(hs->snonce, ek.nonce, 32); hs->have_snonce = 1; }
+        if (!hs->have_mic) {                             /* prefer first MIC frame (M2) */
+            if (!hs->mic_frame) hs->mic_frame = malloc(ek.eapol_len);
+            memcpy(hs->mic_frame, ek.eapol, ek.eapol_len);
+            hs->mic_len = ek.eapol_len;
+            memcpy(hs->mic, ek.mic_field, 16);
+            memset(hs->mic_frame + ek.mic_offset, 0, 16);  /* zero MIC for recompute */
             hs->have_mic = 1;
         }
-    } else if (ack && mic && install) {                  /* M3: ANonce + enc GTK */
-        memcpy(hs->anonce, nonce, 32); hs->have_anonce = 1;
-        if (dlen > 0 && !hs->have_m3) {
-            hs->m3_keydata = malloc(dlen);
-            memcpy(hs->m3_keydata, kdata, dlen);
-            hs->m3_keydata_len = dlen;
-            memcpy(hs->m3_key_iv, key_iv, 16);
-            hs->m3_encrypted = (kinfo >> 12) & 1;        /* encrypted key data */
+    } else if (ek.ack && ek.mic && ek.install) {         /* M3: ANonce + enc GTK */
+        memcpy(hs->anonce, ek.nonce, 32); hs->have_anonce = 1;
+        if (ek.keydata_len > 0 && !hs->have_m3) {
+            hs->m3_keydata = malloc(ek.keydata_len);
+            memcpy(hs->m3_keydata, ek.keydata, ek.keydata_len);
+            hs->m3_keydata_len = ek.keydata_len;
+            memcpy(hs->m3_key_iv, ek.key_iv, 16);
+            hs->m3_encrypted = ek.encrypted;
             hs->have_m3 = 1;
         }
     }
-    (void)scratch;
-}
-
-/* ================================================================== */
-/* GTK extraction from decrypted key data (RSN KDEs)                  */
-/* ================================================================== */
-static int extract_gtk(const uint8_t *kd, size_t len, uint8_t *idx,
-                       uint8_t *gtk, uint8_t *gtk_len)
-{
-    size_t o = 0;
-    while (o + 2 <= len) {
-        uint8_t id = kd[o], l = kd[o + 1];
-        if (o + 2 + l > len) break;
-        if (id == 0xdd && l >= 6 && kd[o+2]==0x00 && kd[o+3]==0x0f &&
-            kd[o+4]==0xac && kd[o+5]==0x01) {            /* GTK KDE */
-            *idx = kd[o + 6] & 0x03;
-            uint8_t klen = l - 6 - 2;                    /* minus OUI+type(4)? */
-            /* KDE data: oui(3)+type(1)=4 then keyid(1)+reserved(1)+gtk */
-            klen = (uint8_t)(l - 4 - 2);
-            if (klen > 32) klen = 32;
-            memcpy(gtk, kd + o + 8, klen);
-            *gtk_len = klen;
-            return 0;
-        }
-        if (id == 0) break;
-        o += 2 + l;
-    }
-    return -1;
 }
 
 /* ================================================================== */
@@ -601,59 +439,9 @@ static void out_record(chunk_t *ck, const rec_t *r, const uint8_t *data, uint32_
 /* try to decrypt one protected data MPDU. Returns plaintext length (payload
  * after the 802.11 header) or -1. On success writes payload to pout and sets
  * *key_u / *key_g for decrypt-count attribution. */
-static int decrypt_mpdu(const dot11_t *h, const uint8_t *mpdu, uint32_t mlen,
-                        uint8_t *pout, chunk_t *ck, int *ukey_i, int *gkey_i,
-                        uint8_t *last_u, uint8_t *last_c);
-
-/* identify (bssid,sta) for a data frame */
-static void frame_bssid_sta(const dot11_t *h, uint8_t bssid[6], uint8_t sta[6])
-{
-    if (h->tods && !h->fromds) { memcpy(bssid, h->a1, 6); memcpy(sta, h->a2, 6); }
-    else if (h->fromds && !h->tods) { memcpy(bssid, h->a2, 6); memcpy(sta, h->a1, 6); }
-    else if (!h->tods && !h->fromds) { memcpy(bssid, h->a3, 6); memcpy(sta, h->a2, 6); }
-    else { memcpy(bssid, h->a2, 6); memcpy(sta, h->a1, 6); } /* WDS best effort */
-}
-
-/* build CCMP AAD + nonce, then decrypt */
-static int do_ccmp(const uint8_t tk[16], const dot11_t *h,
-                   const uint8_t *mpdu, uint32_t mlen, uint8_t *out)
-{
-    /* cipher header = 8 bytes after 802.11 header */
-    const uint8_t *ch = mpdu + h->hdrlen;
-    const uint8_t *data = ch + 8;
-    if ((uint32_t)h->hdrlen + 8 >= mlen) return -1;
-    uint32_t dlen = mlen - h->hdrlen - 8;
-    uint8_t pn[6] = { ch[0], ch[1], ch[4], ch[5], ch[6], ch[7] };  /* pn0..pn5 */
-
-    uint8_t nonce[13];
-    nonce[0] = (uint8_t)h->tid;                          /* priority; mgmt bit 0 */
-    memcpy(nonce + 1, h->a2, 6);
-    nonce[7]=pn[5]; nonce[8]=pn[4]; nonce[9]=pn[3]; nonce[10]=pn[2]; nonce[11]=pn[1]; nonce[12]=pn[0];
-
-    uint8_t aad[32]; int al = 0;
-    aad[0] = mpdu[0] & 0x8f; aad[1] = mpdu[1] & 0xc7; al = 2;
-    memcpy(aad + al, h->a1, 6); al += 6;
-    memcpy(aad + al, h->a2, 6); al += 6;
-    memcpy(aad + al, h->a3, 6); al += 6;
-    aad[al++] = mpdu[22] & 0x0f; aad[al++] = 0;          /* SC: frag kept, seq 0 */
-    if (h->a4) { memcpy(aad + al, h->a4, 6); al += 6; }
-    if (h->qos) { aad[al++] = (uint8_t)h->tid; aad[al++] = 0; }
-
-    return wd_ccmp_decrypt(tk, nonce, aad, al, data, dlen, out) == 0 ? (int)(dlen - 8) : -1;
-}
-
-static int do_tkip(const uint8_t tk[16], const dot11_t *h,
-                   const uint8_t *mpdu, uint32_t mlen, uint8_t *out)
-{
-    const uint8_t *ch = mpdu + h->hdrlen;
-    if ((uint32_t)h->hdrlen + 8 >= mlen) return -1;
-    uint32_t dlen = mlen - h->hdrlen - 8;
-    uint8_t tsc[6] = { ch[2], ch[0], ch[4], ch[5], ch[6], ch[7] };
-    if (wd_tkip_decrypt(tk, h->a2, tsc, ch + 8, dlen, out) != 0) return -1;
-    /* returned length = dlen-4 (ICV removed); strip trailing 8-byte Michael MIC */
-    int plen = (int)dlen - 4 - 8;
-    return plen >= 0 ? plen : -1;
-}
+#define do_ccmp dot11_ccmp_decrypt
+#define do_tkip dot11_tkip_decrypt
+#define frame_bssid_sta dot11_bssid_sta
 
 static int decrypt_mpdu(const dot11_t *h, const uint8_t *mpdu, uint32_t mlen,
                         uint8_t *pout, chunk_t *ck, int *ukey_i, int *gkey_i,
@@ -698,22 +486,14 @@ static int decrypt_mpdu(const dot11_t *h, const uint8_t *mpdu, uint32_t mlen,
     }
 }
 
-/* true if an 802.11 data payload (starting at the LLC/SNAP header) is an
- * RFC1042/SNAP-encapsulated IPv4 or IPv6 packet. */
-static int payload_is_ip(const uint8_t *p, uint32_t len)
-{
-    if (len < 8) return 0;
-    if (!(p[0]==0xaa && p[1]==0xaa && p[2]==0x03 && p[3]==0 && p[4]==0 && p[5]==0)) return 0;
-    uint16_t et = (uint16_t)((p[6] << 8) | p[7]);
-    return et == 0x0800 || et == 0x86dd;         /* IPv4 / IPv6 */
-}
+#define payload_is_ip dot11_payload_is_ip
 
 /* process one record into the chunk output */
 static void process_record(chunk_t *ck, const rec_t *r)
 {
     ck->n_total++;
     int fcs, flags_off;
-    int l2 = l2_offset(r->linktype, r->pkt, r->caplen, &fcs, &flags_off);
+    int l2 = dot11_l2_offset(r->linktype, r->pkt, r->caplen, &fcs, &flags_off);
 
     static __thread uint8_t pbuf[65536];
     static __thread uint8_t fbuf[70000];
@@ -729,7 +509,7 @@ static void process_record(chunk_t *ck, const rec_t *r)
     if (l2 >= 0 && (uint32_t)l2 <= r->caplen) {
         mpdu = r->pkt + l2; mlen = r->caplen - l2;
         if (fcs && mlen >= 4) mlen -= 4;                 /* drop trailing FCS */
-        if (mlen >= 24 && parse_dot11(mpdu, mlen, &h) == 0) parsed = 1;
+        if (mlen >= 24 && dot11_parse(mpdu, mlen, &h) == 0) parsed = 1;
     }
 
     if (parsed && h.type == 2 && h.protected_) {
@@ -809,6 +589,7 @@ static void *pbk_worker(void *arg)
 }
 
 static int run_decrypt(void);
+static int run_crack(void);
 
 int main(int argc, char **argv);
 
@@ -884,9 +665,18 @@ int main(int argc, char **argv)
         else if (!strcmp(a,"--forget")) opt.act_forget=NEXT();
         else if (!strcmp(a,"--purge-all")) opt.act_purge_all=1;
         else if (!strcmp(a,"--dry-run")) opt.dry_run=1;
+        else if (!strcmp(a,"--crack")) opt.act_crack=1;
+        else if (!strcmp(a,"-W")||!strcmp(a,"--wordlists")) { if(opt.n_wl<64) opt.wl[opt.n_wl++]=NEXT(); }
+        else if (!strcmp(a,"--rules")) { if(opt.n_rulefiles<32) opt.rulefiles[opt.n_rulefiles++]=NEXT(); }
+        else if (!strcmp(a,"--mask")) opt.mask=NEXT();
+        else if (!strcmp(a,"--no-patterns")) opt.no_patterns=1;
+        else if (!strcmp(a,"-1")) opt.cs[0]=NEXT();
+        else if (!strcmp(a,"-2")) opt.cs[1]=NEXT();
+        else if (!strcmp(a,"-3")) opt.cs[2]=NEXT();
+        else if (!strcmp(a,"-4")) opt.cs[3]=NEXT();
         else if (!strcmp(a,"-h")||!strcmp(a,"--help")) { usage(stdout); return 0; }
         else if (a[0]=='-') { fprintf(stderr,"unknown option %s\n",a); return 2; }
-        else opt.in_path = a;
+        else { opt.in_path = a; if(opt.n_pcaps<64) opt.pcaps[opt.n_pcaps++]=a; }
         #undef NEXT
     }
 
@@ -914,6 +704,15 @@ int main(int argc, char **argv)
         if (did_action) wd_store_save(&store, opt.dry_run);
         wd_store_free(&store); return 0;
     }
+    if (opt.act_crack) {
+        int rc = run_crack();
+        if (did_action) { /* purge flags already applied above */ }
+        wd_store_cleanup(&store, opt.max_age_days, opt.max_per_pair);
+        wd_store_save(&store, opt.dry_run);
+        wd_store_free(&store);
+        return rc;
+    }
+
     if (did_action && !opt.in_path) {
         wd_store_save(&store, opt.dry_run); wd_store_free(&store); return 0;
     }
@@ -954,7 +753,6 @@ static int run_decrypt(void)
     iter_t it; iter_init(&it, &cap, start_off, 0);
     rec_t r;
     long total = 0, n_eapol = 0;
-    uint8_t scratch[70000];
 
     /* chunk boundaries for the decrypt pass */
     const size_t CHUNK = 4u * 1024 * 1024;
@@ -967,18 +765,18 @@ static int run_decrypt(void)
     while (iter_next(&it, &r)) {
         total++;
         int fcs, fo;
-        int l2 = l2_offset(r.linktype, r.pkt, r.caplen, &fcs, &fo);
+        int l2 = dot11_l2_offset(r.linktype, r.pkt, r.caplen, &fcs, &fo);
         if (l2 >= 0 && (uint32_t)l2 <= r.caplen) {
             const uint8_t *mpdu = r.pkt + l2;
             uint32_t mlen = r.caplen - l2;
             if (fcs && mlen >= 4) mlen -= 4;
             dot11_t h;
-            if (mlen >= 24 && parse_dot11(mpdu, mlen, &h) == 0) {
+            if (mlen >= 24 && dot11_parse(mpdu, mlen, &h) == 0) {
                 if (h.type == 0 && (h.subtype==8||h.subtype==5||h.subtype==0||h.subtype==2))
                     handle_mgmt_ssid(&h, mpdu, mlen);
                 else if (h.type == 2) {
                     uint32_t el;
-                    if (find_eapol(mpdu, h.hdrlen, mlen, &el)) { handle_eapol(&h, mpdu, mlen, scratch); n_eapol++; }
+                    if (dot11_find_eapol(mpdu, h.hdrlen, mlen, &el)) { handle_eapol(&h, mpdu, mlen); n_eapol++; }
                 }
             }
         }
@@ -1094,7 +892,7 @@ static int run_decrypt(void)
             }
             if (kdlen) {
                 uint8_t idx=0, gtk[32], glen=0;
-                if (extract_gtk(kd, kdlen, &idx, gtk, &glen) == 0 && glen) {
+                if (dot11_extract_gtk(kd, kdlen, &idx, gtk, &glen) == 0 && glen) {
                     gkey_t *g = add_gkey(hs->bssid, idx);
                     uint8_t gc = (ni && ni->group) ? ni->group : (cipher ? cipher : 4);
                     if (g) { g->cipher = gc; memcpy(g->gtk, gtk, glen); g->gtk_len = glen;

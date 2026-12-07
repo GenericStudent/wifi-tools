@@ -80,7 +80,8 @@ void wd_store_load(wd_store *s)
     size_t need = off + (size_t)h->n_net * sizeof(wd_net_rec)
                       + (size_t)h->n_pmk * sizeof(wd_pmk_rec)
                       + (size_t)h->n_ptk * sizeof(wd_ptk_rec)
-                      + (size_t)h->n_gtk * sizeof(wd_gtk_rec);
+                      + (size_t)h->n_gtk * sizeof(wd_gtk_rec)
+                      + (size_t)h->n_hs  * sizeof(wd_hs_rec);
     if (need > (size_t)st.st_size) { free(buf); quarantine(s->path, "truncated"); return; }
 
     uint32_t crc = wd_crc32(buf + sizeof(*h), need - sizeof(*h));
@@ -93,11 +94,13 @@ void wd_store_load(wd_store *s)
     s->cap_pmk = h->n_pmk ? h->n_pmk : 1; s->pmk = calloc(s->cap_pmk, sizeof(wd_pmk_rec));
     s->cap_ptk = h->n_ptk ? h->n_ptk : 1; s->ptk = calloc(s->cap_ptk, sizeof(wd_ptk_rec));
     s->cap_gtk = h->n_gtk ? h->n_gtk : 1; s->gtk = calloc(s->cap_gtk, sizeof(wd_gtk_rec));
+    s->cap_hs  = h->n_hs  ? h->n_hs  : 1; s->hs  = calloc(s->cap_hs,  sizeof(wd_hs_rec));
 
     memcpy(s->net, buf + off, (size_t)h->n_net * sizeof(wd_net_rec)); off += (size_t)h->n_net * sizeof(wd_net_rec); s->n_net = h->n_net;
     memcpy(s->pmk, buf + off, (size_t)h->n_pmk * sizeof(wd_pmk_rec)); off += (size_t)h->n_pmk * sizeof(wd_pmk_rec); s->n_pmk = h->n_pmk;
     memcpy(s->ptk, buf + off, (size_t)h->n_ptk * sizeof(wd_ptk_rec)); off += (size_t)h->n_ptk * sizeof(wd_ptk_rec); s->n_ptk = h->n_ptk;
-    memcpy(s->gtk, buf + off, (size_t)h->n_gtk * sizeof(wd_gtk_rec)); s->n_gtk = h->n_gtk;
+    memcpy(s->gtk, buf + off, (size_t)h->n_gtk * sizeof(wd_gtk_rec)); off += (size_t)h->n_gtk * sizeof(wd_gtk_rec); s->n_gtk = h->n_gtk;
+    memcpy(s->hs,  buf + off, (size_t)h->n_hs  * sizeof(wd_hs_rec));  s->n_hs  = h->n_hs;
     free(buf);
 }
 
@@ -197,6 +200,38 @@ wd_gtk_rec *wd_store_put_gtk(wd_store *s, const uint8_t bssid[6], uint8_t idx,
     return r;
 }
 
+wd_hs_rec *wd_store_put_hs(wd_store *s, const uint8_t bssid[6], const uint8_t sta[6],
+                           const uint8_t *ssid, uint8_t ssid_len,
+                           uint8_t akm, uint8_t ver,
+                           const uint8_t anonce[32], const uint8_t snonce[32],
+                           const uint8_t mic[16],
+                           const uint8_t *eapol, uint16_t eapol_len)
+{
+    if (eapol_len > WD_HS_EAPOL_MAX) return NULL;
+    if (ssid_len > 32) ssid_len = 32;
+    for (uint32_t i = 0; i < s->n_hs; i++) {
+        wd_hs_rec *r = &s->hs[i];
+        if (memcmp(r->bssid, bssid, 6) == 0 && memcmp(r->sta, sta, 6) == 0 &&
+            memcmp(r->anonce, anonce, 32) == 0 && memcmp(r->snonce, snonce, 32) == 0) {
+            if (ssid_len && !r->ssid_len) { r->ssid_len = ssid_len; memcpy(r->ssid, ssid, ssid_len); }
+            r->last_seen = now_sec();
+            return r;                   /* identical handshake already stored */
+        }
+    }
+    s->hs = ensure(s->hs, s->n_hs, &s->cap_hs, sizeof(wd_hs_rec));
+    wd_hs_rec *r = &s->hs[s->n_hs++];
+    memset(r, 0, sizeof(*r));
+    memcpy(r->bssid, bssid, 6); memcpy(r->sta, sta, 6);
+    if (ssid_len) { r->ssid_len = ssid_len; memcpy(r->ssid, ssid, ssid_len); }
+    r->akm = akm; r->ver = ver;
+    memcpy(r->anonce, anonce, 32); memcpy(r->snonce, snonce, 32);
+    memcpy(r->mic, mic, 16);
+    r->eapol_len = eapol_len; memcpy(r->eapol, eapol, eapol_len);
+    r->first_seen = r->last_seen = r->created = now_sec();
+    s->added_hs++;
+    return r;
+}
+
 /* ------------------------------------------------------------------ */
 /* maintenance                                                        */
 /* ------------------------------------------------------------------ */
@@ -204,12 +239,20 @@ static void del_ptk(wd_store *s, uint32_t i) { s->ptk[i] = s->ptk[--s->n_ptk]; }
 static void del_gtk(wd_store *s, uint32_t i) { s->gtk[i] = s->gtk[--s->n_gtk]; }
 static void del_pmk(wd_store *s, uint32_t i) { s->pmk[i] = s->pmk[--s->n_pmk]; }
 static void del_net(wd_store *s, uint32_t i) { s->net[i] = s->net[--s->n_net]; }
+static void del_hs (wd_store *s, uint32_t i) { s->hs[i]  = s->hs[--s->n_hs];  }
 
 uint32_t wd_store_cleanup(wd_store *s, int max_age_days, int max_per_pair)
 {
     uint32_t removed = 0;
     uint64_t now = now_sec();
     uint64_t age = (uint64_t)max_age_days * 86400;
+
+    /* drop solved handshakes: once the PMK is stored the raw HS is redundant.
+     * Unsolved handshakes are kept indefinitely so --crack can retry them. */
+    for (uint32_t i = 0; i < s->n_hs; ) {
+        if (s->hs[i].flags & WD_HS_SOLVED) { del_hs(s, i); removed++; }
+        else i++;
+    }
 
     /* expire stale session keys (PMKs never auto-expire) */
     for (uint32_t i = 0; i < s->n_ptk; ) {
@@ -290,6 +333,11 @@ uint32_t wd_store_forget(wd_store *s, const char *match)
                   (!is_mac && s->net[i].ssid_len == mlen && memcmp(s->net[i].ssid, match, mlen) == 0);
         if (hit) { del_net(s, i); r++; } else i++;
     }
+    for (uint32_t i = 0; i < s->n_hs; ) {
+        int hit = (is_mac && (memcmp(s->hs[i].bssid, mac, 6) == 0 || memcmp(s->hs[i].sta, mac, 6) == 0)) ||
+                  (!is_mac && s->hs[i].ssid_len == mlen && memcmp(s->hs[i].ssid, match, mlen) == 0);
+        if (hit) { del_hs(s, i); r++; } else i++;
+    }
     if (is_mac) {
         for (uint32_t i = 0; i < s->n_ptk; ) {
             if (memcmp(s->ptk[i].bssid, mac, 6) == 0 || memcmp(s->ptk[i].sta, mac, 6) == 0)
@@ -324,18 +372,21 @@ int wd_store_save(wd_store *s, int dry_run)
     flock(fd, LOCK_EX);
 
     size_t body = (size_t)s->n_net * sizeof(wd_net_rec) + (size_t)s->n_pmk * sizeof(wd_pmk_rec)
-                + (size_t)s->n_ptk * sizeof(wd_ptk_rec) + (size_t)s->n_gtk * sizeof(wd_gtk_rec);
-    uint8_t *buf = malloc(body);
+                + (size_t)s->n_ptk * sizeof(wd_ptk_rec) + (size_t)s->n_gtk * sizeof(wd_gtk_rec)
+                + (size_t)s->n_hs  * sizeof(wd_hs_rec);
+    uint8_t *buf = malloc(body ? body : 1);
     size_t off = 0;
     memcpy(buf + off, s->net, (size_t)s->n_net * sizeof(wd_net_rec)); off += (size_t)s->n_net * sizeof(wd_net_rec);
     memcpy(buf + off, s->pmk, (size_t)s->n_pmk * sizeof(wd_pmk_rec)); off += (size_t)s->n_pmk * sizeof(wd_pmk_rec);
     memcpy(buf + off, s->ptk, (size_t)s->n_ptk * sizeof(wd_ptk_rec)); off += (size_t)s->n_ptk * sizeof(wd_ptk_rec);
-    memcpy(buf + off, s->gtk, (size_t)s->n_gtk * sizeof(wd_gtk_rec));
+    memcpy(buf + off, s->gtk, (size_t)s->n_gtk * sizeof(wd_gtk_rec)); off += (size_t)s->n_gtk * sizeof(wd_gtk_rec);
+    memcpy(buf + off, s->hs,  (size_t)s->n_hs  * sizeof(wd_hs_rec));
 
     wd_store_hdr h;
     memset(&h, 0, sizeof(h));
     h.magic = WD_STORE_MAGIC; h.version = WD_STORE_VERSION;
     h.n_net = s->n_net; h.n_pmk = s->n_pmk; h.n_ptk = s->n_ptk; h.n_gtk = s->n_gtk;
+    h.n_hs = s->n_hs;
     h.created = s->created; h.updated = now_sec();
     h.body_crc = wd_crc32(buf, body);
 
@@ -408,10 +459,26 @@ void wd_store_print(wd_store *s, int csv)
         }
     }
     free(rows);
+
+    /* captured handshakes awaiting a crack */
+    if (s->n_hs) {
+        if (!csv) {
+            printf("\nhandshakes (wifi-decrypt --crack):\n");
+            printf("%-20s %-17s %-17s %-8s %10s  %s\n","SSID","BSSID","STA","STATUS","TRIES","LAST SEEN");
+        }
+        for (uint32_t i = 0; i < s->n_hs; i++) {
+            wd_hs_rec *r = &s->hs[i];
+            macstr(r->bssid, bs); macstr(r->sta, ss); timestr(r->last_seen, ts);
+            memcpy(ssid, r->ssid, r->ssid_len); ssid[r->ssid_len] = 0;
+            const char *st = (r->flags & WD_HS_SOLVED) ? "solved" : "pending";
+            if (csv) printf("HS,%s,%s,%s,%s,%llu,%llu,\n", ssid, bs, ss, st, (unsigned long long)r->tries, (unsigned long long)r->last_seen);
+            else printf("%-20s %-17s %-17s %-8s %10llu  %s\n", r->ssid_len?ssid:"<hidden>", bs, ss, st, (unsigned long long)r->tries, ts);
+        }
+    }
 }
 
 void wd_store_free(wd_store *s)
 {
-    free(s->net); free(s->pmk); free(s->ptk); free(s->gtk);
+    free(s->net); free(s->pmk); free(s->ptk); free(s->gtk); free(s->hs);
     memset(s, 0, sizeof(*s));
 }
