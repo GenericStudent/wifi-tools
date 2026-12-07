@@ -601,6 +601,7 @@ static void usage(FILE *o)
 "\n"
 "Usage: wifi-decrypt [options] <input.pcap|pcapng>\n"
 "       wifi-decrypt --keys [--store PATH]        (list stored keys, no input)\n"
+"       wifi-decrypt --crack [crack-opts] [pcap...]  (recover passphrases)\n"
 "\n"
 "Key options:\n"
 "  -p, --pass PHRASE     WiFi passphrase (SSID auto-detected from the capture)\n"
@@ -624,6 +625,17 @@ static void usage(FILE *o)
 "      --forget X        drop entries matching an SSID, BSSID or STA MAC\n"
 "      --purge-all       delete the key store\n"
 "      --dry-run         report purges without modifying the store\n"
+"\n"
+"Crack (--crack): attack handshakes harvested in the store (by wifi-collector)\n"
+"plus any handshakes in the pcaps you list. Candidates are tried in this order:\n"
+"stored PMKs, built-in patterns, wordlists, rule-mangled wordlists, then a mask.\n"
+"Recovered PMKs/PTKs are written to the store; solved handshakes are retired.\n"
+"      -W, --wordlists P wordlist file or directory of files (repeatable)\n"
+"      --rules FILE      hashcat-style rule file, applied to each word (repeatable)\n"
+"      --mask MASK       brute force: ?l ?u ?d ?s ?a ?b and ?1..?4, e.g.\n"
+"                        --mask '?u?l?l?l?l?d?d?d?d'\n"
+"      -1/-2/-3/-4 SET   custom charset for ?1../?4 (e.g. -1 '?l?d')\n"
+"      --no-patterns     skip the built-in common-passphrase list\n"
 "\n"
 "Not supported (passphrase alone cannot decrypt): WPA3-SAE, WPA-Enterprise,\n"
 "802.11w management-frame protection, GCMP. A stored PTK decrypts a later\n"
@@ -1051,4 +1063,312 @@ static int run_decrypt(void)
 
     long decrypted = duni + dgrp;
     return decrypted > 0 ? 0 : 1;
+}
+
+/* ================================================================== */
+/* --crack: recover passphrases for stored/scanned handshakes         */
+/* ================================================================== */
+typedef struct {
+    uint8_t bssid[6], sta[6];
+    uint8_t ssid[32]; int ssid_len;
+    int akm, ver, cipher;
+    uint8_t anonce[32], snonce[32], mic[16];
+    uint8_t eapol[WD_HS_EAPOL_MAX]; int eapol_len;
+    int from_store;
+    _Atomic int solved;
+    char pass[64];
+    uint8_t pmk[32];
+} ctgt_t;
+
+static ctgt_t *ctgt; static int n_ctgt, cap_ctgt;
+typedef struct { uint8_t s[32]; int len; } ssid_t;
+static ssid_t cssid[256]; static int n_cssid;
+
+static wd_candgen gen;
+static _Atomic int c_solved;
+static _Atomic uint_least64_t c_tried;
+static pthread_mutex_t res_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void crack_add_target(const uint8_t bssid[6], const uint8_t sta[6],
+                             const uint8_t *ssid, int ssid_len, int akm, int ver,
+                             int cipher, const uint8_t anonce[32], const uint8_t snonce[32],
+                             const uint8_t mic[16], const uint8_t *eapol, int eapol_len,
+                             int from_store)
+{
+    if (ssid_len <= 0 || eapol_len <= 0 || eapol_len > WD_HS_EAPOL_MAX) return;
+    for (int i = 0; i < n_ctgt; i++) {
+        ctgt_t *t = &ctgt[i];
+        if (!memcmp(t->bssid,bssid,6) && !memcmp(t->sta,sta,6) &&
+            t->ssid_len==ssid_len && !memcmp(t->ssid,ssid,ssid_len) &&
+            !memcmp(t->anonce,anonce,32) && !memcmp(t->snonce,snonce,32)) return;
+    }
+    if (n_ctgt >= cap_ctgt) { cap_ctgt = cap_ctgt ? cap_ctgt*2 : 16; ctgt = realloc(ctgt, sizeof(ctgt_t)*cap_ctgt); }
+    ctgt_t *t = &ctgt[n_ctgt++];
+    memset(t, 0, sizeof(*t));
+    memcpy(t->bssid,bssid,6); memcpy(t->sta,sta,6);
+    memcpy(t->ssid,ssid,ssid_len); t->ssid_len=ssid_len;
+    t->akm=akm; t->ver=ver; t->cipher=cipher?cipher:WD_CIPHER_CCMP;
+    memcpy(t->anonce,anonce,32); memcpy(t->snonce,snonce,32); memcpy(t->mic,mic,16);
+    memcpy(t->eapol,eapol,eapol_len); t->eapol_len=eapol_len;
+    t->from_store=from_store;
+
+    int dup=0;
+    for (int i=0;i<n_cssid;i++) if (cssid[i].len==ssid_len && !memcmp(cssid[i].s,ssid,ssid_len)){dup=1;break;}
+    if (!dup && n_cssid<256) { memcpy(cssid[n_cssid].s,ssid,ssid_len); cssid[n_cssid].len=ssid_len; n_cssid++; }
+}
+
+/* scan one pcap: populate handshakes and SSID map, add complete ones as targets
+ * (and persist them to the store so they can be re-cracked later). */
+static void crack_scan_pcap(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fprintf(stderr, "cannot open %s: %s\n", path, strerror(errno)); return; }
+    struct stat st; if (fstat(fd,&st)!=0 || st.st_size<=0) { close(fd); return; }
+    uint8_t *base = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) { fprintf(stderr, "mmap %s failed\n", path); return; }
+
+    static cap_t cap; g_cap = &cap;
+    if (cap_open(&cap, base, st.st_size) != 0) {
+        fprintf(stderr, "%s: unrecognised capture format\n", path);
+        munmap(base, st.st_size); return;
+    }
+    n_nets = 0; n_hss = 0;                         /* fresh per file */
+
+    size_t start_off = cap.is_ng ? 0 : cap.data_off;
+    iter_t it; iter_init(&it, &cap, start_off, 0);
+    rec_t r;
+    while (iter_next(&it, &r)) {
+        int fcs, fo;
+        int l2 = dot11_l2_offset(r.linktype, r.pkt, r.caplen, &fcs, &fo);
+        if (l2 < 0 || (uint32_t)l2 > r.caplen) continue;
+        const uint8_t *mpdu = r.pkt + l2;
+        uint32_t mlen = r.caplen - l2;
+        if (fcs && mlen >= 4) mlen -= 4;
+        dot11_t h;
+        if (mlen < 24 || dot11_parse(mpdu, mlen, &h) != 0) continue;
+        if (h.type == 0 && (h.subtype==8||h.subtype==5||h.subtype==0||h.subtype==2))
+            handle_mgmt_ssid(&h, mpdu, mlen);
+        else if (h.type == 2) {
+            uint32_t el;
+            if (dot11_find_eapol(mpdu, h.hdrlen, mlen, &el)) handle_eapol(&h, mpdu, mlen);
+        }
+    }
+
+    int added = 0;
+    for (int i = 0; i < n_hss; i++) {
+        hs_t *hs = &hss[i];
+        if (!(hs->have_anonce && hs->have_snonce && hs->have_mic) || !hs->mic_frame) continue;
+        int elen = (int)hs->mic_len; if (elen > WD_HS_EAPOL_MAX) continue;
+        netinfo_t *ni = net_get(hs->bssid);
+        if (ni && ni->ssid_len) {
+            crack_add_target(hs->bssid, hs->sta, ni->ssid, ni->ssid_len, ni->akm,
+                             hs->key_desc_ver, ni->pairwise, hs->anonce, hs->snonce,
+                             hs->mic, hs->mic_frame, elen, 0);
+            if (opt.use_store)
+                wd_store_put_hs(&store, hs->bssid, hs->sta, ni->ssid, ni->ssid_len,
+                                ni->akm, hs->key_desc_ver, hs->anonce, hs->snonce,
+                                hs->mic, hs->mic_frame, (uint16_t)elen);
+            added++;
+        } else {
+            /* SSID unknown (hidden / no beacon): try every SSID seen in this file */
+            for (int j = 0; j < n_nets; j++) if (nets[j].ssid_len)
+                crack_add_target(hs->bssid, hs->sta, nets[j].ssid, nets[j].ssid_len,
+                                 nets[j].akm, hs->key_desc_ver, nets[j].pairwise,
+                                 hs->anonce, hs->snonce, hs->mic, hs->mic_frame, elen, 0);
+        }
+    }
+    fprintf(stderr, "scanned %s: %d complete handshake(s)\n", path, added);
+    munmap(base, st.st_size);
+}
+
+static void *crack_worker(void *arg)
+{
+    (void)arg;
+    char batch[128][64];
+    for (;;) {
+        if (atomic_load(&c_solved) >= n_ctgt) break;
+        int m = wd_candgen_next(&gen, batch, 128);
+        if (m == 0) break;
+        for (int b = 0; b < m; b++) {
+            const char *cand = batch[b];
+            for (int si = 0; si < n_cssid; si++) {
+                int any = 0;
+                for (int t = 0; t < n_ctgt; t++)
+                    if (!atomic_load(&ctgt[t].solved) && ctgt[t].ssid_len==cssid[si].len &&
+                        !memcmp(ctgt[t].ssid,cssid[si].s,cssid[si].len)) { any=1; break; }
+                if (!any) continue;
+                uint8_t pmk[32];
+                if (wd_pbkdf2_pmk(cand, cssid[si].s, cssid[si].len, pmk) != 0) continue;
+                for (int t = 0; t < n_ctgt; t++) {
+                    ctgt_t *tg = &ctgt[t];
+                    if (atomic_load(&tg->solved)) continue;
+                    if (tg->ssid_len!=cssid[si].len || memcmp(tg->ssid,cssid[si].s,cssid[si].len)) continue;
+                    uint8_t ptk[64], mic[16];
+                    wd_derive_ptk(pmk, tg->akm?tg->akm:WD_AKM_PSK, tg->bssid, tg->sta,
+                                  tg->anonce, tg->snonce, ptk, 64);
+                    wd_eapol_mic(tg->ver, ptk, tg->eapol, tg->eapol_len, mic);
+                    if (memcmp(mic, tg->mic, 16) == 0) {
+                        pthread_mutex_lock(&res_lock);
+                        if (!atomic_load(&tg->solved)) {
+                            atomic_store(&tg->solved, 1);
+                            snprintf(tg->pass, sizeof(tg->pass), "%s", cand);
+                            memcpy(tg->pmk, pmk, 32);
+                            atomic_fetch_add(&c_solved, 1);
+                        }
+                        pthread_mutex_unlock(&res_lock);
+                    }
+                }
+            }
+        }
+        atomic_fetch_add(&c_tried, (uint_least64_t)m);
+        if (atomic_load(&c_solved) >= n_ctgt) break;
+    }
+    return NULL;
+}
+
+/* try PMKs already in the store (instant, no cracking) */
+static void crack_try_known_pmks(void)
+{
+    for (uint32_t k = 0; k < store.n_pmk; k++) {
+        wd_pmk_rec *pm = &store.pmk[k];
+        for (int t = 0; t < n_ctgt; t++) {
+            ctgt_t *tg = &ctgt[t];
+            if (atomic_load(&tg->solved)) continue;
+            if (tg->ssid_len != pm->ssid_len || memcmp(tg->ssid, pm->ssid, pm->ssid_len)) continue;
+            uint8_t ptk[64], mic[16];
+            wd_derive_ptk(pm->pmk, tg->akm?tg->akm:WD_AKM_PSK, tg->bssid, tg->sta,
+                          tg->anonce, tg->snonce, ptk, 64);
+            wd_eapol_mic(tg->ver, ptk, tg->eapol, tg->eapol_len, mic);
+            if (memcmp(mic, tg->mic, 16) == 0) {
+                atomic_store(&tg->solved, 1);
+                snprintf(tg->pass, sizeof(tg->pass), "%s", "(stored PMK)");
+                memcpy(tg->pmk, pm->pmk, 32);
+                atomic_fetch_add(&c_solved, 1);
+            }
+        }
+    }
+}
+
+/* add every regular file in a directory (or the path itself if a file) */
+static void add_wordlist_path(const char *path, char ***files, int *n, int *cap)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) { fprintf(stderr, "wordlist %s: %s\n", path, strerror(errno)); return; }
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path); if (!d) return;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            char p[4096]; snprintf(p, sizeof(p), "%s/%s", path, de->d_name);
+            struct stat s2; if (stat(p,&s2)==0 && S_ISREG(s2.st_mode)) {
+                if (*n >= *cap) { *cap = *cap?*cap*2:8; *files = realloc(*files, sizeof(char*)*(*cap)); }
+                (*files)[(*n)++] = strdup(p);
+            }
+        }
+        closedir(d);
+    } else {
+        if (*n >= *cap) { *cap = *cap?*cap*2:8; *files = realloc(*files, sizeof(char*)*(*cap)); }
+        (*files)[(*n)++] = strdup(path);
+    }
+}
+
+static int run_crack(void)
+{
+    /* 1. targets from the store (unsolved handshakes) */
+    for (uint32_t i = 0; i < store.n_hs; i++) {
+        wd_hs_rec *r = &store.hs[i];
+        if (r->flags & WD_HS_SOLVED) continue;
+        crack_add_target(r->bssid, r->sta, r->ssid, r->ssid_len, r->akm, r->ver,
+                         0, r->anonce, r->snonce, r->mic, r->eapol, r->eapol_len, 1);
+    }
+    /* 2. targets from any pcaps on the command line */
+    for (int i = 0; i < opt.n_pcaps; i++) crack_scan_pcap(opt.pcaps[i]);
+
+    if (n_ctgt == 0) {
+        fprintf(stderr, "no handshakes to crack (store has none and no pcap supplied)\n");
+        return 1;
+    }
+    fprintf(stderr, "cracking %d handshake(s) across %d SSID(s)\n", n_ctgt, n_cssid);
+
+    /* 3. instant: stored PMKs */
+    crack_try_known_pmks();
+
+    /* 4. wordlists + rules + mask pipeline, if anything is left */
+    char **files=NULL; int nfiles=0, capf=0;
+    char **rules=NULL; int nrules=0, capr=0;
+    for (int i = 0; i < opt.n_wl; i++) add_wordlist_path(opt.wl[i], &files, &nfiles, &capf);
+    for (int i = 0; i < opt.n_rulefiles; i++) {
+        FILE *f = fopen(opt.rulefiles[i], "r");
+        if (!f) { fprintf(stderr, "rules %s: %s\n", opt.rulefiles[i], strerror(errno)); continue; }
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            size_t l=strlen(line); while(l && (line[l-1]=='\n'||line[l-1]=='\r')) line[--l]=0;
+            if (!line[0] || line[0]=='#') continue;
+            if (nrules>=capr) { capr=capr?capr*2:64; rules=realloc(rules,sizeof(char*)*capr); }
+            rules[nrules++]=strdup(line);
+        }
+        fclose(f);
+    }
+
+    if (atomic_load(&c_solved) < n_ctgt) {
+        memset(&gen, 0, sizeof(gen));
+        gen.use_patterns = !opt.no_patterns;
+        gen.files = files; gen.nfiles = nfiles;
+        gen.rules = rules; gen.nrules = nrules;
+        gen.mask = opt.mask;
+        for (int i=0;i<4;i++) gen.cs[i]=opt.cs[i];
+        wd_candgen_start(&gen);
+
+        int nth = opt.threads>0?opt.threads:1;
+        pthread_t *th = malloc(sizeof(pthread_t)*nth);
+        for (int i=0;i<nth;i++) pthread_create(&th[i],NULL,crack_worker,NULL);
+        for (int i=0;i<nth;i++) pthread_join(th[i],NULL);
+        free(th);
+        wd_candgen_free(&gen);
+    }
+
+    /* 5. persist results: PMK, PTK, mark handshakes solved */
+    uint64_t tried = (uint64_t)atomic_load(&c_tried);
+    for (int t = 0; t < n_ctgt; t++) {
+        ctgt_t *tg = &ctgt[t];
+        if (!atomic_load(&tg->solved)) continue;
+        if (opt.use_store) {
+            wd_store_put_pmk(&store, tg->ssid, tg->ssid_len, tg->akm, tg->pmk);
+            uint8_t ptk[64];
+            wd_derive_ptk(tg->pmk, tg->akm?tg->akm:WD_AKM_PSK, tg->bssid, tg->sta,
+                          tg->anonce, tg->snonce, ptk, 64);
+            wd_store_put_ptk(&store, tg->bssid, tg->sta, tg->akm, tg->cipher,
+                             ptk, ptk+16, ptk+32, 1);
+            for (uint32_t i = 0; i < store.n_hs; i++)
+                if (!memcmp(store.hs[i].bssid, tg->bssid, 6) && !memcmp(store.hs[i].sta, tg->sta, 6)) {
+                    store.hs[i].flags |= WD_HS_SOLVED;
+                    if (!store.hs[i].ssid_len) { store.hs[i].ssid_len=tg->ssid_len; memcpy(store.hs[i].ssid,tg->ssid,tg->ssid_len); }
+                }
+        }
+    }
+    /* bump tries on handshakes we attacked but didn't solve */
+    if (opt.use_store) for (uint32_t i=0;i<store.n_hs;i++)
+        if (!(store.hs[i].flags & WD_HS_SOLVED)) store.hs[i].tries += tried;
+
+    /* 6. report */
+    char bs[18], ss[100];
+    int solved = atomic_load(&c_solved);
+    fprintf(stderr, "\n== crack results ==  %d/%d solved, %llu candidates tried\n",
+            solved, n_ctgt, (unsigned long long)tried);
+    for (int t = 0; t < n_ctgt; t++) {
+        ctgt_t *tg = &ctgt[t];
+        macfmt(tg->bssid, bs); ssidfmt(tg->ssid, tg->ssid_len, ss);
+        if (atomic_load(&tg->solved))
+            fprintf(stderr, "  [+] %-20s %s  ->  %s\n", ss, bs, tg->pass);
+        else
+            fprintf(stderr, "  [-] %-20s %s  (not found)\n", ss, bs);
+    }
+
+    for (int i=0;i<nfiles;i++) free(files[i]);
+    free(files);
+    for (int i=0;i<nrules;i++) free(rules[i]);
+    free(rules);
+    free(ctgt); ctgt=NULL; n_ctgt=cap_ctgt=0; n_cssid=0;
+    return solved > 0 ? 0 : 1;
 }

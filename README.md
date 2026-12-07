@@ -117,6 +117,38 @@ The store is:
   runs cleanup (see below) before saving atomically (temp + fsync + rename,
   under `flock`).
 
+### Captured handshakes — harvest now, crack later
+
+`wifi-collector` writes **every complete 4-way handshake it sees** into the
+store, cracked or not. Uncracked ones sit there as pending `HS` records until
+you attack them with `wifi-decrypt --crack` (they are never auto-cracked). A
+handshake is retired automatically once its PMK is known.
+
+```sh
+wifi-decrypt --keys            # lists pending/solved handshakes at the bottom
+wifi-decrypt --crack -W /usr/share/wordlists                 # crack stored HS
+wifi-decrypt --crack -W lists --rules best64.rule            # + rule mangling
+wifi-decrypt --crack --mask '?u?l?l?l?l?d?d?d?d'             # + brute force
+wifi-decrypt --crack handshakes.pcap -W lists                # also pull HS from a pcap
+```
+
+`--crack` attacks the handshakes already in the store **plus** any handshakes
+found in the pcaps you pass on the command line (those are also saved to the
+store). Candidates are tried in order of likelihood:
+
+1. **stored PMKs** — instant, no cracking;
+2. **built-in patterns** — the most common Wi-Fi passphrases (skip with `--no-patterns`);
+3. **wordlists** — every file under each `-W` path, streamed;
+4. **rules** — each `--rules` file is a hashcat-style rule set applied to every
+   word (supported functions: `: l u c C t TN r d pN f { } $X ^X [ ] DN iNX oNX
+   sXY @X zN ZN q k K *NM`); unknown functions skip that rule;
+5. **mask** — `--mask` brute-forces with `?l ?u ?d ?s ?a ?b` and custom charsets
+   `?1..?4` (set via `-1`..`-4`), e.g. `-1 '?l?d' --mask '?1?1?1?1?1?1?1?1'`.
+
+Cracking is multithreaded (`-j`). Recovered PMKs and session keys land in the
+store, so a later `wifi-decrypt capture.pcap` (no `-p`) decrypts straight away.
+Handshakes are key material, so they live in the same 0600 store.
+
 Store commands:
 
 ```sh
@@ -182,8 +214,10 @@ Exit status is non-zero when nothing could be decrypted.
    RC4 + ICV), validated by the MIC/ICV, then rewrite the frame in the clear.
 
 Files: `crypto.c/.h` (key derivation + ciphers over libcrypto),
-`store.c/.h` (binary key store), `dot11.c/.h` (shared 802.11/radiotap parsing
-and frame ciphers), `wifi-decrypt.c` (I/O, handshake, threading, CLI).
+`store.c/.h` (binary key store, incl. captured-handshake records),
+`dot11.c/.h` (shared 802.11/radiotap parsing and frame ciphers),
+`crack.c/.h` (rule + mask candidate engine for `--crack`),
+`wifi-decrypt.c` (I/O, handshake, threading, CLI).
 
 ---
 
@@ -236,7 +270,9 @@ What it does:
   pool (`-j`), against: (1) PMKs already in the shared store (instant, no
   cracking); (2) a built-in list of the most common Wi-Fi passphrases, most
   likely first; (3) every file in the `-W` wordlist directory, streamed. The
-  recovered PMK and session keys are written to the shared store.
+  recovered PMK and session keys are written to the shared store. **Every
+  complete handshake is also saved** (cracked or not), so one left uncracked
+  now can be attacked later with `wifi-decrypt --crack` (see above).
 * **Decrypts + writes** — decrypted data frames are written to
   `-w <dir>/wifi-<timestamp>.pcap`, **rotated every hour** (`--rotate S`).
   Protected frames seen *before* the key is recovered are buffered and

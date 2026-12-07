@@ -37,61 +37,181 @@ static int rpos(char c)
 static char tgl(char c) { return isupper((unsigned char)c) ? (char)tolower((unsigned char)c)
                                                            : (char)toupper((unsigned char)c); }
 
+#define WBUF 256
+#define WMAX 200                 /* hard cap on working length; keeps GCC happy */
+
 int wd_rule_apply(const char *rule, const char *in, char *out, size_t outsz)
 {
-    char w[256];
+    char w[WBUF];
     size_t n = strlen(in);
-    if (n >= sizeof(w)) n = sizeof(w) - 1;
-    memcpy(w, in, n); w[n] = 0;
+    if (n > WMAX) n = WMAX;
+    memcpy(w, in, n);
+    w[n] = 0;
 
     for (const char *p = rule; *p; ) {
         char op = *p++;
         switch (op) {
-            case ' ': case '\t': break;          /* separators between funcs */
-            case ':': break;                     /* nop */
-            case 'l': for (size_t i=0;i<n;i++) w[i]=(char)tolower((unsigned char)w[i]); break;
-            case 'u': for (size_t i=0;i<n;i++) w[i]=(char)toupper((unsigned char)w[i]); break;
-            case 'c': if(n){ w[0]=(char)toupper((unsigned char)w[0]); for(size_t i=1;i<n;i++) w[i]=(char)tolower((unsigned char)w[i]); } break;
-            case 'C': if(n){ w[0]=(char)tolower((unsigned char)w[0]); for(size_t i=1;i<n;i++) w[i]=(char)toupper((unsigned char)w[i]); } break;
-            case 't': for (size_t i=0;i<n;i++) w[i]=tgl(w[i]); break;
-            case 'T': { int i=rpos(*p); if(!*p) return 0; p++; if(i<0) return 0; if((size_t)i<n) w[i]=tgl(w[i]); } break;
-            case 'r': for (size_t i=0;i<n/2;i++){ char t=w[i]; w[i]=w[n-1-i]; w[n-1-i]=t; } break;
-            case 'd': if (2*n < sizeof(w)) { memcpy(w+n,w,n); n*=2; w[n]=0; } else return 0; break;
-            case 'f': if (2*n < sizeof(w)) { for(size_t i=0;i<n;i++) w[n+i]=w[n-1-i]; n*=2; w[n]=0; } else return 0; break;
-            case 'p': { int c=rpos(*p); if(!*p) return 0; p++; if(c<0) return 0;
-                        if (n*(size_t)(c+1) >= sizeof(w)) return 0; size_t base=n;
-                        for(int k=0;k<c;k++){ memcpy(w+n,w,base); n+=base; } w[n]=0; } break;
-            case '{': if(n){ char t=w[0]; memmove(w,w+1,n-1); w[n-1]=t; } break;
-            case '}': if(n){ char t=w[n-1]; memmove(w+1,w,n-1); w[0]=t; } break;
-            case '$': { char ch=*p; if(!ch) return 0; p++; if(n+1>=sizeof(w)) return 0; w[n++]=ch; w[n]=0; } break;
-            case '^': { char ch=*p; if(!ch) return 0; p++; if(n+1>=sizeof(w)) return 0; memmove(w+1,w,n); w[0]=ch; n++; w[n]=0; } break;
-            case '[': if(n){ memmove(w,w+1,n-1); n--; w[n]=0; } break;
-            case ']': if(n){ n--; w[n]=0; } break;
-            case 'D': { int i=rpos(*p); if(!*p) return 0; p++; if(i<0) return 0;
-                        if((size_t)i<n){ memmove(w+i,w+i+1,n-i-1); n--; w[n]=0; } } break;
-            case 'i': { int i=rpos(*p); if(!*p) return 0; p++; char ch=*p; if(!ch) return 0; p++;
-                        if(i<0) return 0; if((size_t)i>n) i=(int)n; if(n+1>=sizeof(w)) return 0;
-                        memmove(w+i+1,w+i,n-(size_t)i); w[i]=ch; n++; w[n]=0; } break;
-            case 'o': { int i=rpos(*p); if(!*p) return 0; p++; char ch=*p; if(!ch) return 0; p++;
-                        if(i<0) return 0; if((size_t)i<n) w[i]=ch; } break;
-            case 's': { char x=*p; if(!x) return 0; p++; char y=*p; if(!y) return 0; p++;
-                        for(size_t i=0;i<n;i++) if(w[i]==x) w[i]=y; } break;
-            case '@': { char x=*p; if(!x) return 0; p++; size_t j=0;
-                        for(size_t i=0;i<n;i++) if(w[i]!=x) w[j++]=w[i]; n=j; w[n]=0; } break;
-            case 'z': { int c=rpos(*p); if(!*p) return 0; p++; if(c<0||!n) return 0;
-                        if(n+(size_t)c>=sizeof(w)) return 0; memmove(w+c,w,n);
-                        char first=w[c]; for(int k=0;k<c;k++) w[k]=first; n+=(size_t)c; w[n]=0; } break;
-            case 'Z': { int c=rpos(*p); if(!*p) return 0; p++; if(c<0||!n) return 0;
-                        if(n+(size_t)c>=sizeof(w)) return 0; char last=w[n-1];
-                        for(int k=0;k<c;k++) w[n+k]=last; n+=(size_t)c; w[n]=0; } break;
-            case 'q': { if(2*n>=sizeof(w)) return 0; char tmp[256]; size_t j=0;
-                        for(size_t i=0;i<n;i++){ tmp[j++]=w[i]; tmp[j++]=w[i]; }
-                        memcpy(w,tmp,j); n=j; w[n]=0; } break;
-            case 'k': if(n>=2){ char t=w[0]; w[0]=w[1]; w[1]=t; } break;
-            case 'K': if(n>=2){ char t=w[n-1]; w[n-1]=w[n-2]; w[n-2]=t; } break;
-            case '*': { int a=rpos(*p); if(!*p) return 0; p++; int b=rpos(*p); if(!*p) return 0; p++;
-                        if(a<0||b<0) return 0; if((size_t)a<n&&(size_t)b<n){ char t=w[a]; w[a]=w[b]; w[b]=t; } } break;
-            default: return 0;                   /* unsupported function */
+            case ' ': case '\t':                 /* separators between funcs */
+            case ':':                            /* nop */
+                break;
+            case 'l':
+                for (size_t i=0;i<n;i++) w[i]=(char)tolower((unsigned char)w[i]);
+                break;
+            case 'u':
+                for (size_t i=0;i<n;i++) w[i]=(char)toupper((unsigned char)w[i]);
+                break;
+            case 'c':
+                if (n) {
+                    w[0]=(char)toupper((unsigned char)w[0]);
+                    for (size_t i=1;i<n;i++) w[i]=(char)tolower((unsigned char)w[i]);
+                }
+                break;
+            case 'C':
+                if (n) {
+                    w[0]=(char)tolower((unsigned char)w[0]);
+                    for (size_t i=1;i<n;i++) w[i]=(char)toupper((unsigned char)w[i]);
+                }
+                break;
+            case 't':
+                for (size_t i=0;i<n;i++) w[i]=tgl(w[i]);
+                break;
+            case 'T': {
+                if (!*p) return 0;
+                int i=rpos(*p++);
+                if (i<0) return 0;
+                if ((size_t)i<n) w[i]=tgl(w[i]);
+                break;
+            }
+            case 'r':
+                for (size_t i=0;i<n/2;i++) { char t=w[i]; w[i]=w[n-1-i]; w[n-1-i]=t; }
+                break;
+            case 'd':
+                if (2*n > WMAX) return 0;
+                memcpy(w+n,w,n); n*=2; w[n]=0;
+                break;
+            case 'f':
+                if (n==0 || 2*n > WMAX) return 0;
+                for (size_t i=0;i<n;i++) {
+                    size_t di = n+i;
+                    if (di >= WBUF) return 0;    /* explicit bound for the compiler */
+                    w[di] = w[n-1-i];
+                }
+                n*=2; w[n]=0;
+                break;
+            case 'p': {
+                if (!*p) return 0;
+                int c=rpos(*p++);
+                if (c<0 || n*(size_t)(c+1) > WMAX) return 0;
+                size_t base=n;
+                for (int k=0;k<c;k++) { memcpy(w+n,w,base); n+=base; }
+                w[n]=0;
+                break;
+            }
+            case '{':
+                if (n) { char t=w[0]; memmove(w,w+1,n-1); w[n-1]=t; }
+                break;
+            case '}':
+                if (n) { char t=w[n-1]; memmove(w+1,w,n-1); w[0]=t; }
+                break;
+            case '$': {
+                char ch=*p; if (!ch) return 0; p++;
+                if (n+1 > WMAX) return 0;
+                w[n++]=ch; w[n]=0;
+                break;
+            }
+            case '^': {
+                char ch=*p; if (!ch) return 0; p++;
+                if (n+1 > WMAX) return 0;
+                memmove(w+1,w,n); w[0]=ch; n++; w[n]=0;
+                break;
+            }
+            case '[':
+                if (n) { memmove(w,w+1,n-1); n--; w[n]=0; }
+                break;
+            case ']':
+                if (n) { n--; w[n]=0; }
+                break;
+            case 'D': {
+                if (!*p) return 0;
+                int i=rpos(*p++);
+                if (i<0) return 0;
+                if ((size_t)i<n) { memmove(w+i,w+i+1,n-(size_t)i-1); n--; w[n]=0; }
+                break;
+            }
+            case 'i': {
+                if (!*p) return 0;
+                int i=rpos(*p++);
+                char ch=*p; if (!ch) return 0; p++;
+                if (i<0) return 0;
+                if ((size_t)i>n) i=(int)n;
+                if (n+1 > WMAX) return 0;
+                memmove(w+i+1,w+i,n-(size_t)i); w[i]=ch; n++; w[n]=0;
+                break;
+            }
+            case 'o': {
+                if (!*p) return 0;
+                int i=rpos(*p++);
+                char ch=*p; if (!ch) return 0; p++;
+                if (i<0) return 0;
+                if ((size_t)i<n) w[i]=ch;
+                break;
+            }
+            case 's': {
+                char x=*p; if (!x) return 0; p++;
+                char y=*p; if (!y) return 0; p++;
+                for (size_t i=0;i<n;i++) if (w[i]==x) w[i]=y;
+                break;
+            }
+            case '@': {
+                char x=*p; if (!x) return 0; p++;
+                size_t j=0;
+                for (size_t i=0;i<n;i++) if (w[i]!=x) w[j++]=w[i];
+                n=j; w[n]=0;
+                break;
+            }
+            case 'z': {
+                if (!*p) return 0;
+                int c=rpos(*p++);
+                if (c<0 || !n || n+(size_t)c > WMAX) return 0;
+                memmove(w+c,w,n);
+                char first=w[c];
+                for (int k=0;k<c;k++) w[k]=first;
+                n+=(size_t)c; w[n]=0;
+                break;
+            }
+            case 'Z': {
+                if (!*p) return 0;
+                int c=rpos(*p++);
+                if (c<0 || !n || n+(size_t)c > WMAX) return 0;
+                char last=w[n-1];
+                for (int k=0;k<c;k++) w[n+k]=last;
+                n+=(size_t)c; w[n]=0;
+                break;
+            }
+            case 'q': {
+                if (2*n > WMAX) return 0;
+                char tmp[WBUF]; size_t j=0;
+                for (size_t i=0;i<n;i++) { tmp[j++]=w[i]; tmp[j++]=w[i]; }
+                memcpy(w,tmp,j); n=j; w[n]=0;
+                break;
+            }
+            case 'k':
+                if (n>=2) { char t=w[0]; w[0]=w[1]; w[1]=t; }
+                break;
+            case 'K':
+                if (n>=2) { char t=w[n-1]; w[n-1]=w[n-2]; w[n-2]=t; }
+                break;
+            case '*': {
+                if (!*p) return 0;
+                int a=rpos(*p++);
+                if (!*p) return 0;
+                int b=rpos(*p++);
+                if (a<0 || b<0) return 0;
+                if ((size_t)a<n && (size_t)b<n) { char t=w[a]; w[a]=w[b]; w[b]=t; }
+                break;
+            }
+            default:
+                return 0;                        /* unsupported function */
         }
     }
     if (n >= outsz) return 0;
