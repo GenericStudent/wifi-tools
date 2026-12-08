@@ -2,5 +2,4 @@ wifi-decrypt
 wifi-collector
 *.pcap
 *.pcapng
-passwords/
 wifi-captures/
