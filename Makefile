@@ -5,8 +5,9 @@ CC      ?= cc
 COMMON   = crypto.c store.c dot11.c
 # crack.c (rule/mask candidate engine) is used only by wifi-decrypt --crack.
 DEC_SRC  = crack.c
-# netlink80211.c (nl80211 interface listing) is used only by wifi-collector.
-COLL_SRC = netlink80211.c
+# netlink80211.c (nl80211 interface listing) is only in wifi-collector; it also
+# links crack.c for the shared percent-decode helper (wd_url_decode).
+COLL_SRC = netlink80211.c crack.c
 HDRS     = crypto.h store.h dot11.h netlink80211.h crack.h
 WARN     = -Wall -Wextra -Wno-deprecated-declarations
 # OpenSSL 3.0 marks the low-level HMAC/RC4/CMAC APIs deprecated; we use them

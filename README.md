@@ -51,6 +51,13 @@ Produces `./wifi-decrypt`. Needs `libcrypto` headers (`libssl-dev` /
 # Simplest: passphrase + capture. SSID auto-detected.
 wifi-decrypt -p 'mypassword' capture.pcap
 
+# Try several passphrases at once (all are tried; the matching one is used)
+wifi-decrypt -p oldpass -p newpass -p guestpass capture.pcap
+
+# Passphrases with spaces/odd bytes: percent-encode them and pass --url-decode
+# (e.g. 'spud3%20' -> the passphrase "spud3 " with a trailing space)
+wifi-decrypt --url-decode -p 'spud3%20' capture.pcap
+
 # Choose the output file
 wifi-decrypt -p 'mypassword' capture.pcapng -o clear.pcap
 
@@ -117,26 +124,37 @@ The store is:
   runs cleanup (see below) before saving atomically (temp + fsync + rename,
   under `flock`).
 
-### Captured handshakes — harvest now, crack later
+### Cracking: on a normal decrypt, and "crack later" with `--crack`
 
-`wifi-collector` writes **every complete 4-way handshake it sees** into the
-store, cracked or not. Uncracked ones sit there as pending `HS` records until
-you attack them with `wifi-decrypt --crack` (they are never auto-cracked). A
-handshake is retired automatically once its PMK is known.
+Decrypting a capture now **attempts the passphrase automatically**. If the
+handshakes in the file are not already unlocked by `-p`/`-k` or a stored PMK,
+`wifi-decrypt` runs the full candidate pipeline (below) against them and
+decrypts with whatever it recovers — so you can just point it at a capture and
+a wordlist:
+
+```sh
+wifi-decrypt capture.pcap -W /usr/share/wordlists            # try the wordlist
+wifi-decrypt capture.pcap -W lists --rules best64.rule       # + rule mangling
+wifi-decrypt capture.pcap --mask '?u?l?l?l?l?d?d?d?d'        # + brute force
+wifi-decrypt capture.pcap -p guess1 -p guess2 -W lists       # -p guesses first
+```
+
+`--crack` is for the **harvest-now, crack-later** workflow instead: it attacks
+the handshakes `wifi-collector` saved into the store (plus any in pcaps you
+list), **without** decrypting anything. `wifi-collector` writes every complete
+4-way handshake it sees into the store, cracked or not; uncracked ones sit there
+as pending `HS` records, and a handshake is retired once its PMK is known.
 
 ```sh
 wifi-decrypt --keys            # lists pending/solved handshakes at the bottom
 wifi-decrypt --crack -W /usr/share/wordlists                 # crack stored HS
-wifi-decrypt --crack -W lists --rules best64.rule            # + rule mangling
 wifi-decrypt --crack --mask '?u?l?l?l?l?d?d?d?d'             # + brute force
 wifi-decrypt --crack handshakes.pcap -W lists                # also pull HS from a pcap
 ```
 
-`--crack` attacks the handshakes already in the store **plus** any handshakes
-found in the pcaps you pass on the command line (those are also saved to the
-store). Candidates are tried in order of likelihood:
+In both modes candidates are tried in order of likelihood:
 
-1. **stored PMKs** — instant, no cracking;
+1. **stored PMKs and any `-p` passphrases** — instant, no cracking;
 2. **built-in patterns** — the most common Wi-Fi passphrases (skip with `--no-patterns`);
 3. **wordlists** — every file under each `-W` path, streamed;
 4. **rules** — each `--rules` file is a hashcat-style rule set applied to every
@@ -145,9 +163,13 @@ store). Candidates are tried in order of likelihood:
 5. **mask** — `--mask` brute-forces with `?l ?u ?d ?s ?a ?b` and custom charsets
    `?1..?4` (set via `-1`..`-4`), e.g. `-1 '?l?d' --mask '?1?1?1?1?1?1?1?1'`.
 
-Cracking is multithreaded (`-j`). Recovered PMKs and session keys land in the
+Cracking is multithreaded (`-j`), and when stderr is a terminal it shows a live
+per-handshake progress bar (percentage through the candidate keyspace, or
+`CRACKED: <pass>` once solved). Recovered PMKs and session keys land in the
 store, so a later `wifi-decrypt capture.pcap` (no `-p`) decrypts straight away.
-Handshakes are key material, so they live in the same 0600 store.
+Handshakes are key material, so they live in the same 0600 store. To skip
+cracking on a normal decrypt, pass `--no-patterns` and no `-W`/`--mask`.
+Wordlist entries (and `-p` values) can be percent-encoded with `--url-decode`.
 
 Store commands:
 
@@ -199,6 +221,12 @@ Exit status is non-zero when nothing could be decrypted.
   802.11w protected management frames. These are detected and reported, not
   silently mis-handled.
 * A stored PTK only applies while the station's association lasts (see above).
+* You do **not** need all four handshake messages: the pairwise key (unicast
+  decryption) needs only the ANonce (M1 or M3), the SNonce (M2) and one MIC
+  frame — i.e. **M1+M2 is enough**. M3 is additionally required only for the
+  **group** key (GTK), which decrypts broadcast/multicast frames; M4 is not
+  needed. A capture missing M3 decrypts unicast fine but leaves group frames
+  (reported as `failed`) undecryptable.
 
 ## How it works (brief)
 
@@ -257,13 +285,45 @@ is left as-is. So just point it at a managed interface:
 sudo ./wifi-collector -i wlp2s0 -W /usr/share/wordlists
 ```
 
+**Channels.** A monitor interface only hears the one channel it is tuned to, so
+by default the collector **hops** across every channel the card supports,
+`--dwell` ms each (250 by default). Scope the hop to a band with `--band`, or
+pin a single channel with `-c`:
+
+```sh
+sudo ./wifi-collector -i wlp2s0                      # hop all bands (discovery)
+sudo ./wifi-collector -i wlp2s0 --band 5             # hop 5 GHz channels only
+sudo ./wifi-collector -i wlp2s0 --channels 1,6,36,149 # hop only this set
+sudo ./wifi-collector -i wlp2s0 -c 36                # lock to channel 36 (5180 MHz)
+sudo ./wifi-collector -i wlp2s0 -c 2437              # lock to 2437 MHz (channel 6)
+```
+
+The TUI's **`CH` / `FREQ` columns** show the channel and centre frequency each
+SSID was last heard on — read from the capture's radiotap/PPI channel field
+when present (so it's correct even on replayed captures), otherwise the live
+tuned frequency. Handy for spotting a target's channel during a sweep, then
+pinning it with `-c`. `--channels` takes channel numbers or MHz, so you can
+watch a few known APs at once instead of the whole band. The AP table is
+**sorted by activity** (beacon + encrypted-frame counts, most active on top),
+with hysteresis so near-tied rows don't flicker in and out of position.
+
+To **reliably catch a specific AP's handshake**, lock (`-c`) to that AP's
+channel — while hopping you only hear a channel during its dwell, so a
+reconnect on another channel can be missed. Use `-L` or a scanner to find the
+AP's channel. (You also can't sniff with the same radio you're associated
+with — use a second adapter, or a different device, to force the reconnect.)
+The TUI header shows the current capture frequency.
+
 What it does:
 
 * **Sets up the interface** — switches it into monitor mode over nl80211 before
   capture and restores its previous mode on exit (skipped if it was already in
   monitor mode, or for `-r` replay).
 * **Captures** from the interface via a raw `AF_PACKET` socket (radiotap /
-  raw-802.11 / Prism), or replays a classic pcap with `-r` (for testing).
+  raw-802.11 / Prism), or replays a capture with `-r` (for testing) — classic
+  **pcap** or **pcapng**, including a `mergecap` of many files with mixed link
+  types (e.g. radiotap + PPI): each packet is decoded with its own interface's
+  link type, so every interface in the merge is processed and decrypted.
 * **Alerts** — a bright banner + log line the moment a complete EAPOL 4-way
   handshake is observed for any BSSID/station.
 * **Recovers keys** — each captured handshake is run, across a cracker thread
@@ -283,7 +343,9 @@ What it does:
   banner; and a scrolling event log. Press `q` to quit (also handles SIGINT).
 
 Options: `-L`/`--list-interfaces` (show Wi-Fi interfaces, monitor support and
-bands/channels, then exit), `-i` iface, `-r` pcap, `-W` wordlist dir, `-w` out dir, `--rotate S`,
+bands/channels, then exit), `-i` iface, `-c`/`--channel` (lock channel/freq),
+`--band` (scope hopping), `--dwell` (hop dwell ms), `-r` pcap, `-W` wordlist dir,
+`--url-decode` (percent-decode wordlist entries), `-w` out dir, `--rotate S`,
 `--patterns-only`, `--no-patterns`, `--store PATH` / `--no-store`, `-j N`,
 `--no-tui`, `--speed X` (replay pacing). See `wifi-collector --help`.
 

@@ -384,3 +384,83 @@ int wifi_restore_iftype(const char *ifname, int saved)
     iface_set_up(ifname, 1);
     return r;
 }
+
+/* ---- channel control ---- */
+
+int wifi_chan_to_freq(int v)
+{
+    if (v >= 2400) return v;                 /* already a frequency in MHz */
+    if (v >= 1 && v <= 13) return 2407 + v*5;
+    if (v == 14) return 2484;
+    if (v >= 36 && v <= 196) return 5000 + v*5;
+    return 0;
+}
+
+int wifi_set_channel(const char *ifname, int freq_mhz)
+{
+    if (freq_mhz <= 0) return -1;
+    int fd = nl_open();
+    if (fd < 0) return -1;
+    int fam = resolve_family(fd);
+    unsigned ifindex = if_nametoindex(ifname);
+    if (fam < 0 || !ifindex) { close(fd); return -1; }
+
+    char buf[256]; memset(buf, 0, sizeof(buf));
+    struct nlmsghdr *nh = (struct nlmsghdr*)buf;
+    nh->nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
+    nh->nlmsg_type = fam;
+    nh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    nh->nlmsg_seq = 4;
+    struct genlmsghdr *gh = (struct genlmsghdr*)NLMSG_DATA(nh);
+    gh->cmd = NL80211_CMD_SET_CHANNEL; gh->version = 0;
+    uint32_t idx = ifindex, freq = (uint32_t)freq_mhz, noht = NL80211_CHAN_NO_HT;
+    put_attr(nh, sizeof(buf), NL80211_ATTR_IFINDEX, 4, &idx);
+    put_attr(nh, sizeof(buf), NL80211_ATTR_WIPHY_FREQ, 4, &freq);
+    put_attr(nh, sizeof(buf), NL80211_ATTR_WIPHY_CHANNEL_TYPE, 4, &noht);
+    if (send(fd, nh, nh->nlmsg_len, 0) < 0) { close(fd); return -1; }
+
+    char rb[4096]; int n = recv(fd, rb, sizeof(rb), 0); int rc = -1;
+    if (n > 0)
+        for (struct nlmsghdr *r=(struct nlmsghdr*)rb; NLMSG_OK(r,(unsigned)n); r=NLMSG_NEXT(r,n))
+            if (r->nlmsg_type == NLMSG_ERROR) {
+                struct nlmsgerr *e = (struct nlmsgerr*)NLMSG_DATA(r);
+                rc = e->error ? -1 : 0;
+                break;
+            }
+    close(fd);
+    return rc;
+}
+
+static int freq_band_id(int f)
+{
+    if (f < 2500) return WIFI_BAND_24;
+    if (f < 5925) return WIFI_BAND_5;
+    if (f < 7125) return WIFI_BAND_6;
+    return -1;
+}
+
+int wifi_list_freqs(const char *ifname, int band, int *out, int max)
+{
+    int fd = nl_open();
+    if (fd < 0) return -1;
+    int fam = resolve_family(fd);
+    if (fam < 0) { close(fd); return -1; }
+    nW = 0; nI = 0;
+    nl_dump(fd, fam, NL80211_CMD_GET_WIPHY, 1, parse_wiphy);
+    nl_dump(fd, fam, NL80211_CMD_GET_INTERFACE, 0, parse_iface);
+    close(fd);
+
+    int wiphy = -1;
+    for (int i = 0; i < nI; i++) if (!strcmp(I[i].name, ifname)) wiphy = I[i].wiphy;
+    if (wiphy < 0) return -1;
+    wiphy_t *w = NULL;
+    for (int i = 0; i < nW; i++) if (W[i].idx == wiphy) { w = &W[i]; break; }
+    if (!w) return 0;
+
+    int n = 0;
+    for (int i = 0; i < w->nfq && n < max; i++) {
+        int f = w->fq[i].freq;
+        if (band == WIFI_BAND_ANY || freq_band_id(f) == band) out[n++] = f;
+    }
+    return n;
+}

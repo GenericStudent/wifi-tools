@@ -28,6 +28,28 @@ const int wd_n_patterns = (int)(sizeof(wd_patterns)/sizeof(wd_patterns[0]));
 /* ------------------------------------------------------------------ */
 /* rule engine                                                        */
 /* ------------------------------------------------------------------ */
+static int hexval(char c)
+{
+    if (c>='0'&&c<='9') return c-'0';
+    if (c>='a'&&c<='f') return c-'a'+10;
+    if (c>='A'&&c<='F') return c-'A'+10;
+    return -1;
+}
+int wd_url_decode(const char *in, char *out, size_t outsz)
+{
+    size_t o = 0;
+    for (const char *p = in; *p; ) {
+        if (o + 1 >= outsz) return -1;
+        if (p[0]=='%' && p[1] && p[2]) {
+            int hi=hexval(p[1]), lo=hexval(p[2]);
+            if (hi>=0 && lo>=0) { out[o++]=(char)((hi<<4)|lo); p+=3; continue; }
+        }
+        out[o++] = *p++;
+    }
+    out[o] = 0;
+    return (int)o;
+}
+
 static int rpos(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -287,6 +309,20 @@ void wd_mask_free(wd_mask *m)
     m->npos = 0;
 }
 
+uint64_t wd_mask_count(const char *mask, const char *const cs[4])
+{
+    wd_mask m;
+    if (wd_mask_init(&m, mask, cs) != 0) return 0;
+    uint64_t k = 1;
+    for (int i = 0; i < m.npos; i++) {
+        if (m.setlen[i] <= 0) { k = 0; break; }
+        if (k > UINT64_MAX / (uint64_t)m.setlen[i]) { k = UINT64_MAX; break; }
+        k *= (uint64_t)m.setlen[i];
+    }
+    wd_mask_free(&m);
+    return k;
+}
+
 /* ------------------------------------------------------------------ */
 /* candidate pipeline                                                 */
 /* ------------------------------------------------------------------ */
@@ -338,7 +374,8 @@ int wd_candgen_next(wd_candgen *g, char (*out)[64], int max)
                 if (!g->fp) { g->file_i++; continue; }
             }
             if (!read_line(g->fp, line, sizeof(line))) { fclose(g->fp); g->fp=NULL; g->file_i++; continue; }
-            if (emit(out, n, line)) n++;
+            if (g->url_decode) { char d[256]; if (wd_url_decode(line,d,sizeof(d))>=0) { if(emit(out,n,d)) n++; } }
+            else if (emit(out, n, line)) n++;
             continue;
         }
         if (g->phase == 2) {                                  /* rules x words */
@@ -350,6 +387,7 @@ int wd_candgen_next(wd_candgen *g, char (*out)[64], int max)
                     if (!g->rfp) { g->rfile_i++; continue; }
                 }
                 if (!read_line(g->rfp, g->rword, sizeof(g->rword))) { fclose(g->rfp); g->rfp=NULL; g->rfile_i++; continue; }
+                if (g->url_decode) { char d[256]; if (wd_url_decode(g->rword,d,sizeof(d))>=0) memcpy(g->rword,d,strlen(d)+1); }
                 if (!g->rword[0]) continue;
                 g->rword_valid = 1; g->rule_i = 0;
             }

@@ -34,7 +34,8 @@
 /* globals / options                                                  */
 /* ================================================================== */
 typedef struct {
-    const char *passphrase;
+    const char *passphrases[32]; int n_pass;
+    int   url_decode;       /* --url-decode: percent-decode -p and wordlists */
     const char *ssids[64]; int n_ssids;
     uint8_t     pmk_cli[32]; int have_pmk_cli;
     const char *in_path;
@@ -70,7 +71,7 @@ static opts_t opt = {
 /* ================================================================== */
 /* candidate PMK set (SSID -> PMK)                                    */
 /* ================================================================== */
-typedef struct { uint8_t ssid[32]; uint8_t ssid_len; uint8_t pmk[32]; uint8_t akm; int from_store; } cand_t;
+typedef struct { uint8_t ssid[32]; uint8_t ssid_len; uint8_t pmk[32]; uint8_t akm; int from_store; int pass_idx; } cand_t;
 static cand_t cands[256]; static int n_cands;
 
 static void add_cand_ssid(const uint8_t *ssid, int len)
@@ -82,6 +83,7 @@ static void add_cand_ssid(const uint8_t *ssid, int len)
     memcpy(cands[n_cands].ssid, ssid, len);
     cands[n_cands].ssid_len = (uint8_t)len;
     cands[n_cands].akm = WD_AKM_PSK;
+    cands[n_cands].pass_idx = -1;
     n_cands++;
 }
 
@@ -582,14 +584,15 @@ static void *pbk_worker(void *arg)
     for (;;) {
         int i = atomic_fetch_add(&pbk_cursor, 1);
         if (i >= n_cands) break;
-        if (cands[i].from_store) continue;
-        wd_pbkdf2_pmk(opt.passphrase, cands[i].ssid, cands[i].ssid_len, cands[i].pmk);
+        if (cands[i].from_store || cands[i].pass_idx < 0) continue;
+        wd_pbkdf2_pmk(opt.passphrases[cands[i].pass_idx], cands[i].ssid, cands[i].ssid_len, cands[i].pmk);
     }
     return NULL;
 }
 
 static int run_decrypt(void);
 static int run_crack(void);
+static void crack_augment_candidates(void);
 
 int main(int argc, char **argv);
 
@@ -604,7 +607,10 @@ static void usage(FILE *o)
 "       wifi-decrypt --crack [crack-opts] [pcap...]  (recover passphrases)\n"
 "\n"
 "Key options:\n"
-"  -p, --pass PHRASE     WiFi passphrase (SSID auto-detected from the capture)\n"
+"  -p, --pass PHRASE     WiFi passphrase (repeatable; all are tried). SSID is\n"
+"                        auto-detected from the capture\n"
+"      --url-decode      percent-decode -p values and wordlist entries, so e.g.\n"
+"                        -p 'spud3%%20' means the passphrase \"spud3 \"\n"
 "  -s, --ssid SSID       add/restrict a candidate SSID (repeatable)\n"
 "  -k, --pmk HEX         use a raw 32-byte PMK (64 hex chars) instead of -p\n"
 "  -o, --out FILE        output pcap (default: <input>.dec.pcap)\n"
@@ -657,7 +663,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         #define NEXT() (++i < argc ? argv[i] : (fprintf(stderr,"missing arg for %s\n",a),exit(2),(char*)0))
-        if (!strcmp(a,"-p")||!strcmp(a,"--pass")) opt.passphrase = NEXT();
+        if (!strcmp(a,"-p")||!strcmp(a,"--pass")) { const char *v=NEXT(); if(opt.n_pass<32) opt.passphrases[opt.n_pass++]=v; }
+        else if (!strcmp(a,"--url-decode")||!strcmp(a,"--urldec")) opt.url_decode=1;
         else if (!strcmp(a,"-s")||!strcmp(a,"--ssid")) { if(opt.n_ssids<64) opt.ssids[opt.n_ssids++]=NEXT(); }
         else if (!strcmp(a,"-k")||!strcmp(a,"--pmk")) { if(hexparse(NEXT(),opt.pmk_cli,32)){fprintf(stderr,"bad PMK hex\n");return 2;} opt.have_pmk_cli=1; }
         else if (!strcmp(a,"-o")||!strcmp(a,"--out")) opt.out_path = NEXT();
@@ -693,6 +700,15 @@ int main(int argc, char **argv)
     }
 
     if (opt.threads <= 0) { long n = sysconf(_SC_NPROCESSORS_ONLN); opt.threads = n > 0 ? (int)n : 1; }
+
+    /* percent-decode -p values if asked (so e.g. 'spud3%20' means 'spud3 ') */
+    if (opt.url_decode) {
+        static char decbuf[32][128];
+        for (int i = 0; i < opt.n_pass; i++) {
+            if (wd_url_decode(opt.passphrases[i], decbuf[i], sizeof(decbuf[i])) >= 0)
+                opt.passphrases[i] = decbuf[i];
+        }
+    }
 
     wd_store_init(&store, opt.store_path, opt.use_store);
     wd_store_load(&store);
@@ -730,8 +746,10 @@ int main(int argc, char **argv)
     }
 
     if (!opt.in_path) { usage(stderr); return 2; }
-    if (!opt.passphrase && !opt.have_pmk_cli && store.n_pmk == 0) {
-        fprintf(stderr, "wifi-decrypt: no passphrase (-p), PMK (-k), or stored keys available\n");
+    int can_crack = !opt.no_patterns || opt.n_wl > 0 || opt.mask || opt.n_rulefiles > 0;
+    if (opt.n_pass == 0 && !opt.have_pmk_cli && store.n_pmk == 0 && !can_crack) {
+        fprintf(stderr, "wifi-decrypt: no passphrase (-p), PMK (-k), stored keys, or crack source\n"
+                        "(wordlist -W / --mask / built-in patterns) available\n");
         return 2;
     }
     int rc = run_decrypt();
@@ -816,6 +834,7 @@ static int run_decrypt(void)
         memcpy(cands[n_cands].pmk, store.pmk[i].pmk, 32);
         cands[n_cands].akm = store.pmk[i].akm;
         cands[n_cands].from_store = 1;
+        cands[n_cands].pass_idx = -1;
         n_cands++;
     }
     /* mark candidates already present in store (skip PBKDF2) */
@@ -827,13 +846,26 @@ static int run_decrypt(void)
 
     if (opt.have_pmk_cli) {
         /* apply the raw PMK to every candidate SSID (and as a wildcard) */
-        for (int i = 0; i < n_cands; i++) if (!cands[i].from_store) { memcpy(cands[i].pmk, opt.pmk_cli, 32); cands[i].from_store = 1; }
+        for (int i = 0; i < n_cands; i++) if (!cands[i].from_store) { memcpy(cands[i].pmk, opt.pmk_cli, 32); cands[i].from_store = 1; cands[i].pass_idx = -1; }
         if (n_cands == 0) { /* no SSID seen; cannot bind PMK to SSID, but keep for MIC trial */
-            memcpy(cands[0].pmk, opt.pmk_cli, 32); cands[0].ssid_len = 0; cands[0].from_store = 1; n_cands = 1;
+            memcpy(cands[0].pmk, opt.pmk_cli, 32); cands[0].ssid_len = 0; cands[0].from_store = 1; cands[0].pass_idx = -1; n_cands = 1;
         }
     }
 
-    if (opt.passphrase) {
+    /* expand the passphrase candidates: one (SSID x passphrase) entry each, so
+     * several -p values are all tried against every SSID. */
+    if (opt.n_pass > 0) {
+        int orig = n_cands;
+        for (int i = 0; i < orig; i++) {
+            if (cands[i].from_store) continue;        /* already has a PMK */
+            cands[i].pass_idx = 0;                    /* first -p fills this slot */
+            for (int p = 1; p < opt.n_pass && n_cands < 256; p++) {
+                cands[n_cands] = cands[i];
+                cands[n_cands].pass_idx = p;
+                cands[n_cands].from_store = 0;
+                n_cands++;
+            }
+        }
         atomic_store(&pbk_cursor, 0);
         int nt = opt.threads < n_cands ? opt.threads : n_cands;
         if (nt < 1) nt = 1;
@@ -841,13 +873,13 @@ static int run_decrypt(void)
         for (int i = 0; i < nt; i++) pthread_create(&th[i], NULL, pbk_worker, NULL);
         for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
     }
+    /* PMKs are recorded in the store only when a handshake verifies them
+     * (below), so wrong -p guesses never pollute the store. */
 
-    /* record PMKs into the store for networks with a known SSID */
-    if (opt.passphrase || opt.have_pmk_cli) {
-        for (int i = 0; i < n_cands; i++)
-            if (cands[i].ssid_len)
-                wd_store_put_pmk(&store, cands[i].ssid, cands[i].ssid_len, cands[i].akm, cands[i].pmk);
-    }
+    /* ---------- attempt all passwords (patterns/wordlists/rules/mask) ----------
+     * Recover PMKs for handshakes the supplied keys don't already cover, then
+     * fold them into the candidate set. Use --crack for store-only cracking. */
+    crack_augment_candidates();
 
     /* ---------- derive session keys from handshakes ---------- */
     int matched_ssid = 0, hs_complete = 0, hs_verified = 0, saw_sae = 0;
@@ -877,6 +909,11 @@ static int run_decrypt(void)
         if (found < 0) continue;
         hs_verified++;
         matched_ssid = 1; (void)matched_ssid;
+
+        /* a verified handshake confirms this PMK for this SSID: record it */
+        if (cands[found].ssid_len)
+            wd_store_put_pmk(&store, cands[found].ssid, cands[found].ssid_len,
+                             cands[found].akm, cands[found].pmk);
 
         uint8_t cipher = ni && ni->pairwise ? ni->pairwise : 0;
         ukey_t *u = add_ukey(hs->bssid, hs->sta);
@@ -1089,6 +1126,83 @@ static _Atomic int c_solved;
 static _Atomic uint_least64_t c_tried;
 static pthread_mutex_t res_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* ---- live progress bars (one per handshake) ---- */
+static volatile int prog_running;
+static uint64_t      prog_keyspace;      /* approximate total candidates */
+
+static uint64_t count_lines(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char buf[65536]; uint64_t n = 0; size_t r; int last = '\n';
+    while ((r = fread(buf, 1, sizeof(buf), f)) > 0) {
+        for (size_t i = 0; i < r; i++) if (buf[i] == '\n') n++;
+        last = buf[r-1];
+    }
+    if (last != '\n') n++;     /* unterminated final line */
+    fclose(f);
+    return n;
+}
+
+static uint64_t crack_keyspace(char **files, int nfiles, int nrules,
+                               const char *mask, const char *const cs[4], int use_pat)
+{
+    uint64_t ks = 0;
+    if (use_pat)
+        for (int i = 0; i < wd_n_patterns; i++) {
+            size_t l = strlen(wd_patterns[i]); if (l >= 8 && l <= 63) ks++;
+        }
+    uint64_t words = 0;
+    for (int i = 0; i < nfiles; i++) words += count_lines(files[i]);
+    ks += words;                               /* plain-word phase */
+    if (nrules > 0) {
+        uint64_t add = words * (uint64_t)nrules;
+        ks = (add > UINT64_MAX - ks) ? UINT64_MAX : ks + add;
+    }
+    if (mask) {
+        uint64_t m = wd_mask_count(mask, cs);
+        ks = (m > UINT64_MAX - ks) ? UINT64_MAX : ks + m;
+    }
+    return ks;
+}
+
+/* redraw one line per target, moving the cursor up over the previous frame */
+static void prog_render(int *shown)
+{
+    if (*shown) fprintf(stderr, "\033[%dA", *shown);
+    uint64_t tried = (uint64_t)atomic_load(&c_tried);
+    char bs[18], ss[100];
+    const int W = 26;
+    for (int t = 0; t < n_ctgt; t++) {
+        ctgt_t *tg = &ctgt[t];
+        macfmt(tg->bssid, bs); ssidfmt(tg->ssid, tg->ssid_len, ss);
+        int done = atomic_load(&tg->solved);
+        double f = done ? 1.0 : (prog_keyspace ? (double)tried/(double)prog_keyspace : 0.0);
+        if (f > 1.0) f = 1.0;
+        char bar[32]; int fill = (int)(f * W);
+        for (int i = 0; i < W; i++) bar[i] = i < fill ? '#' : '-';
+        bar[W] = 0;
+        if (done)
+            fprintf(stderr, "\033[K  %-16.16s %s [%s] CRACKED: %s\n", ss, bs, bar, tg->pass);
+        else
+            fprintf(stderr, "\033[K  %-16.16s %s [%s] %3d%% %llu\n",
+                    ss, bs, bar, (int)(f*100), (unsigned long long)tried);
+    }
+    *shown = n_ctgt;
+    fflush(stderr);
+}
+
+static void *crack_progress(void *arg)
+{
+    (void)arg;
+    if (!isatty(2)) return NULL;          /* no bars when stderr isn't a terminal */
+    int shown = 0;
+    struct timespec ts = {0, 150*1000*1000};
+    while (prog_running) { prog_render(&shown); nanosleep(&ts, NULL); }
+    prog_render(&shown);                  /* final frame */
+    return NULL;
+}
+
 static void crack_add_target(const uint8_t bssid[6], const uint8_t sta[6],
                              const uint8_t *ssid, int ssid_len, int akm, int ver,
                              int cipher, const uint8_t anonce[32], const uint8_t snonce[32],
@@ -1211,9 +1325,11 @@ static void *crack_worker(void *arg)
                     if (memcmp(mic, tg->mic, 16) == 0) {
                         pthread_mutex_lock(&res_lock);
                         if (!atomic_load(&tg->solved)) {
-                            atomic_store(&tg->solved, 1);
+                            /* write pass/pmk before publishing solved, so the
+                             * progress thread never reads a torn passphrase */
                             snprintf(tg->pass, sizeof(tg->pass), "%s", cand);
                             memcpy(tg->pmk, pmk, 32);
+                            atomic_store(&tg->solved, 1);
                             atomic_fetch_add(&c_solved, 1);
                         }
                         pthread_mutex_unlock(&res_lock);
@@ -1250,6 +1366,37 @@ static void crack_try_known_pmks(void)
     }
 }
 
+/* try the passphrases given with -p (already url-decoded) against all targets */
+static void crack_try_passphrases(void)
+{
+    for (int pi = 0; pi < opt.n_pass; pi++) {
+        for (int si = 0; si < n_cssid; si++) {
+            int any = 0;
+            for (int t = 0; t < n_ctgt; t++)
+                if (!atomic_load(&ctgt[t].solved) && ctgt[t].ssid_len==cssid[si].len &&
+                    !memcmp(ctgt[t].ssid,cssid[si].s,cssid[si].len)) { any=1; break; }
+            if (!any) continue;
+            uint8_t pmk[32];
+            if (wd_pbkdf2_pmk(opt.passphrases[pi], cssid[si].s, cssid[si].len, pmk) != 0) continue;
+            for (int t = 0; t < n_ctgt; t++) {
+                ctgt_t *tg = &ctgt[t];
+                if (atomic_load(&tg->solved)) continue;
+                if (tg->ssid_len!=cssid[si].len || memcmp(tg->ssid,cssid[si].s,cssid[si].len)) continue;
+                uint8_t ptk[64], mic[16];
+                wd_derive_ptk(pmk, tg->akm?tg->akm:WD_AKM_PSK, tg->bssid, tg->sta,
+                              tg->anonce, tg->snonce, ptk, 64);
+                wd_eapol_mic(tg->ver, ptk, tg->eapol, tg->eapol_len, mic);
+                if (memcmp(mic, tg->mic, 16) == 0) {
+                    atomic_store(&tg->solved, 1);
+                    snprintf(tg->pass, sizeof(tg->pass), "%s", opt.passphrases[pi]);
+                    memcpy(tg->pmk, pmk, 32);
+                    atomic_fetch_add(&c_solved, 1);
+                }
+            }
+        }
+    }
+}
+
 /* add every regular file in a directory (or the path itself if a file) */
 static void add_wordlist_path(const char *path, char ***files, int *n, int *cap)
 {
@@ -1273,28 +1420,14 @@ static void add_wordlist_path(const char *path, char ***files, int *n, int *cap)
     }
 }
 
-static int run_crack(void)
+/* Solve the targets currently in ctgt[]/cssid[] using, in order: stored PMKs,
+ * -p passphrases, then the built-in patterns / wordlists / rules / mask
+ * pipeline. Fills each solved target's pass/pmk. Returns candidates tried. */
+static uint64_t crack_solve_targets(void)
 {
-    /* 1. targets from the store (unsolved handshakes) */
-    for (uint32_t i = 0; i < store.n_hs; i++) {
-        wd_hs_rec *r = &store.hs[i];
-        if (r->flags & WD_HS_SOLVED) continue;
-        crack_add_target(r->bssid, r->sta, r->ssid, r->ssid_len, r->akm, r->ver,
-                         0, r->anonce, r->snonce, r->mic, r->eapol, r->eapol_len, 1);
-    }
-    /* 2. targets from any pcaps on the command line */
-    for (int i = 0; i < opt.n_pcaps; i++) crack_scan_pcap(opt.pcaps[i]);
-
-    if (n_ctgt == 0) {
-        fprintf(stderr, "no handshakes to crack (store has none and no pcap supplied)\n");
-        return 1;
-    }
-    fprintf(stderr, "cracking %d handshake(s) across %d SSID(s)\n", n_ctgt, n_cssid);
-
-    /* 3. instant: stored PMKs */
     crack_try_known_pmks();
+    crack_try_passphrases();
 
-    /* 4. wordlists + rules + mask pipeline, if anything is left */
     char **files=NULL; int nfiles=0, capf=0;
     char **rules=NULL; int nrules=0, capr=0;
     for (int i = 0; i < opt.n_wl; i++) add_wordlist_path(opt.wl[i], &files, &nfiles, &capf);
@@ -1318,18 +1451,105 @@ static int run_crack(void)
         gen.rules = rules; gen.nrules = nrules;
         gen.mask = opt.mask;
         for (int i=0;i<4;i++) gen.cs[i]=opt.cs[i];
+        gen.url_decode = opt.url_decode;
         wd_candgen_start(&gen);
+
+        prog_keyspace = crack_keyspace(files, nfiles, nrules, opt.mask, opt.cs, !opt.no_patterns);
+        prog_running = 1;
+        pthread_t pth; int have_prog = (pthread_create(&pth, NULL, crack_progress, NULL) == 0);
 
         int nth = opt.threads>0?opt.threads:1;
         pthread_t *th = malloc(sizeof(pthread_t)*nth);
         for (int i=0;i<nth;i++) pthread_create(&th[i],NULL,crack_worker,NULL);
         for (int i=0;i<nth;i++) pthread_join(th[i],NULL);
         free(th);
+
+        prog_running = 0;
+        if (have_prog) pthread_join(pth, NULL);
         wd_candgen_free(&gen);
     }
 
+    for (int i=0;i<nfiles;i++) free(files[i]);
+    free(files);
+    for (int i=0;i<nrules;i++) free(rules[i]);
+    free(rules);
+    return (uint64_t)atomic_load(&c_tried);
+}
+
+/* Normal-decrypt path: attempt to recover PMKs for the capture's handshakes
+ * using the full pipeline, and feed any recovered PMK back into cands[] so the
+ * session-key derivation below picks it up. Handshakes already covered by a
+ * candidate PMK / -p are solved in the fast pre-pass, so the slow pipeline
+ * only runs for the ones that still need it. */
+static void crack_augment_candidates(void)
+{
+    n_ctgt = 0; n_cssid = 0;
+    atomic_store(&c_solved, 0); atomic_store(&c_tried, 0);
+
+    for (int i = 0; i < n_hss; i++) {
+        hs_t *hs = &hss[i];
+        if (!(hs->have_anonce && hs->have_snonce && hs->have_mic) || !hs->mic_frame) continue;
+        int elen = (int)hs->mic_len; if (elen > WD_HS_EAPOL_MAX) continue;
+        netinfo_t *ni = NULL;
+        for (int j = 0; j < n_nets; j++) if (!memcmp(nets[j].bssid, hs->bssid, 6)) { ni = &nets[j]; break; }
+        if (ni && ni->ssid_len)
+            crack_add_target(hs->bssid, hs->sta, ni->ssid, ni->ssid_len, ni->akm,
+                             hs->key_desc_ver, ni->pairwise, hs->anonce, hs->snonce,
+                             hs->mic, hs->mic_frame, elen, 0);
+        else
+            for (int j = 0; j < n_nets; j++) if (nets[j].ssid_len)
+                crack_add_target(hs->bssid, hs->sta, nets[j].ssid, nets[j].ssid_len,
+                                 nets[j].akm, hs->key_desc_ver, nets[j].pairwise,
+                                 hs->anonce, hs->snonce, hs->mic, hs->mic_frame, elen, 0);
+    }
+    if (n_ctgt == 0) return;
+
+    uint64_t tried = crack_solve_targets();
+
+    for (int t = 0; t < n_ctgt; t++) {
+        ctgt_t *tg = &ctgt[t];
+        if (!atomic_load(&tg->solved)) continue;
+        int dup = 0;
+        for (int c = 0; c < n_cands; c++)
+            if (cands[c].ssid_len==tg->ssid_len && !memcmp(cands[c].ssid,tg->ssid,tg->ssid_len) &&
+                !memcmp(cands[c].pmk,tg->pmk,32)) { dup=1; break; }
+        if (dup || n_cands >= 256) continue;
+        memcpy(cands[n_cands].ssid, tg->ssid, tg->ssid_len);
+        cands[n_cands].ssid_len = tg->ssid_len;
+        memcpy(cands[n_cands].pmk, tg->pmk, 32);
+        cands[n_cands].akm = tg->akm;
+        cands[n_cands].from_store = 1;
+        cands[n_cands].pass_idx = -1;
+        n_cands++;
+    }
+    if (tried)
+        fprintf(stderr, "crack: recovered %d/%d handshake(s) by trying %llu candidate(s)\n",
+                atomic_load(&c_solved), n_ctgt, (unsigned long long)tried);
+    free(ctgt); ctgt=NULL; n_ctgt=cap_ctgt=0; n_cssid=0;
+}
+
+static int run_crack(void)
+{
+    /* 1. targets from the store (unsolved handshakes) */
+    for (uint32_t i = 0; i < store.n_hs; i++) {
+        wd_hs_rec *r = &store.hs[i];
+        if (r->flags & WD_HS_SOLVED) continue;
+        crack_add_target(r->bssid, r->sta, r->ssid, r->ssid_len, r->akm, r->ver,
+                         0, r->anonce, r->snonce, r->mic, r->eapol, r->eapol_len, 1);
+    }
+    /* 2. targets from any pcaps on the command line */
+    for (int i = 0; i < opt.n_pcaps; i++) crack_scan_pcap(opt.pcaps[i]);
+
+    if (n_ctgt == 0) {
+        fprintf(stderr, "no handshakes to crack (store has none and no pcap supplied)\n");
+        return 1;
+    }
+    fprintf(stderr, "cracking %d handshake(s) across %d SSID(s)\n", n_ctgt, n_cssid);
+
+    /* 3-4. solve with the full pipeline */
+    uint64_t tried = crack_solve_targets();
+
     /* 5. persist results: PMK, PTK, mark handshakes solved */
-    uint64_t tried = (uint64_t)atomic_load(&c_tried);
     for (int t = 0; t < n_ctgt; t++) {
         ctgt_t *tg = &ctgt[t];
         if (!atomic_load(&tg->solved)) continue;
@@ -1365,10 +1585,6 @@ static int run_crack(void)
             fprintf(stderr, "  [-] %-20s %s  (not found)\n", ss, bs);
     }
 
-    for (int i=0;i<nfiles;i++) free(files[i]);
-    free(files);
-    for (int i=0;i<nrules;i++) free(rules[i]);
-    free(rules);
     free(ctgt); ctgt=NULL; n_ctgt=cap_ctgt=0; n_cssid=0;
     return solved > 0 ? 0 : 1;
 }

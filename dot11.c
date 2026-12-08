@@ -44,6 +44,31 @@ int dot11_payload_is_ip(const uint8_t *p, uint32_t len)
 /* ------------------------------------------------------------------ */
 /* radiotap / PPI / Prism stripping                                   */
 /* ------------------------------------------------------------------ */
+/* Walk a PPI header's fields for the 802.11-Common record (pfh_type 2),
+ * returning its FCS-present flag in *fcs and channel frequency (MHz) in *freq.
+ * Either output may be NULL. Safe on truncated / malformed headers. */
+static void ppi_common(const uint8_t *pkt, uint32_t caplen, int *fcs, int *freq)
+{
+    if (fcs) *fcs = 0;
+    if (freq) *freq = 0;
+    if (caplen < 8) return;
+    uint16_t hlen = rd16le(pkt + 2);
+    if (hlen > caplen || hlen < 8) return;
+    size_t o = 8;
+    while (o + 4 <= hlen) {
+        uint16_t ftype = rd16le(pkt + o);
+        uint16_t flen  = rd16le(pkt + o + 2);
+        size_t fdata = o + 4;
+        if (fdata + flen > hlen) break;
+        if (ftype == 2 && flen >= 20) {              /* 802.11-Common */
+            uint16_t cflags = rd16le(pkt + fdata + 8);
+            if (fcs)  *fcs  = (cflags & 0x1) ? 1 : 0;  /* bit0: FCS at frame end */
+            if (freq) *freq = rd16le(pkt + fdata + 12);
+        }
+        o = fdata + flen;
+    }
+}
+
 int dot11_l2_offset(int linktype, const uint8_t *pkt, uint32_t caplen,
                     int *fcs, int *flags_off)
 {
@@ -68,6 +93,7 @@ int dot11_l2_offset(int linktype, const uint8_t *pkt, uint32_t caplen,
         if (caplen < 8) return -1;
         uint16_t len = rd16le(pkt + 2);
         if (len > caplen) return -1;
+        ppi_common(pkt, caplen, fcs, NULL);          /* honour FCS-present flag */
         return len;
     }
     if (linktype == DLT_PRISM) {
@@ -77,6 +103,36 @@ int dot11_l2_offset(int linktype, const uint8_t *pkt, uint32_t caplen,
         return (int)msglen;
     }
     return -1;
+}
+
+int dot11_radiotap_freq(int linktype, const uint8_t *pkt, uint32_t caplen)
+{
+    if (linktype == DLT_PPI) { int f = 0; ppi_common(pkt, caplen, NULL, &f); return f; }
+    if (linktype != DLT_RADIOTAP || caplen < 8) return 0;
+    uint16_t rtlen = rd16le(pkt + 2);
+    if (rtlen > caplen) return 0;
+
+    /* Skip any chained present bitmaps to find where the data fields start. */
+    size_t pres_off = 4; uint32_t present; int words = 0;
+    do { present = rd32le(pkt + pres_off); pres_off += 4; words++; }
+    while ((present & 0x80000000u) && pres_off + 4 <= rtlen && words < 16);
+    uint32_t p0 = rd32le(pkt + 4);
+
+    /* Alignment and size of radiotap data fields, bits 0..18. Field 3 is
+     * Channel (u16 freq + u16 flags); field 18 is XChannel (u32 flags +
+     * u16 freq + u8 channel + u8 maxpower). */
+    static const uint8_t al[] = {8,1,1,2,2,1,1,2,2,2,1,1,1,1,2,2,1,1,4};
+    static const uint8_t sz[] = {8,1,1,4,2,1,1,2,2,2,1,1,1,1,2,2,1,1,8};
+    size_t foff = pres_off;
+    for (int b = 0; b < 19; b++) {
+        if (!(p0 & (1u << b))) continue;
+        foff = (foff + al[b] - 1) & ~(size_t)(al[b] - 1);
+        if (foff + sz[b] > rtlen) return 0;
+        if (b == 3)  return rd16le(pkt + foff);        /* Channel freq (MHz) */
+        if (b == 18) return rd16le(pkt + foff + 4);    /* XChannel freq (MHz) */
+        foff += sz[b];
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */

@@ -39,6 +39,10 @@ int dot11_parse(const uint8_t *f, uint32_t len, dot11_t *h);
 int dot11_l2_offset(int linktype, const uint8_t *pkt, uint32_t caplen,
                     int *fcs, int *flags_off);
 
+/* If the link-layer header carries a channel/frequency (radiotap Channel or
+ * XChannel field), return it in MHz; otherwise 0. */
+int dot11_radiotap_freq(int linktype, const uint8_t *pkt, uint32_t caplen);
+
 /* For a data frame, resolve the AP (BSSID) and station (STA) addresses. */
 void dot11_bssid_sta(const dot11_t *h, uint8_t bssid[6], uint8_t sta[6]);
 
