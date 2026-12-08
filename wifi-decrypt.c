@@ -26,6 +26,9 @@
 #include <sys/stat.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <termios.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 
 /* Byte readers, DLT values, dot11_t and the 802.11 parsing/crypto helpers all
  * come from the shared dot11 module. */
@@ -1291,14 +1294,28 @@ static ctgt_t *ctgt; static int n_ctgt, cap_ctgt;
 typedef struct { uint8_t s[32]; int len; } ssid_t;
 static ssid_t cssid[256]; static int n_cssid;
 
-static wd_candgen gen;
 static _Atomic int c_solved;
 static _Atomic uint_least64_t c_tried;
 static pthread_mutex_t res_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* ---- live progress bars (one per handshake) ---- */
+/* Per-SSID crack job: its own candidate stream (so pausing one preserves its
+ * position instead of skipping candidates), progress, and pause/done state. */
+typedef struct {
+    wd_candgen gen;
+    _Atomic uint_least64_t tried;
+    _Atomic int paused;              /* user toggled off: excluded from workers */
+    _Atomic int done;                /* all its handshakes solved, or exhausted */
+    int si;                          /* index into cssid[] */
+} sjob_t;
+static sjob_t *sjobs; static int n_sjobs;
+static _Atomic int sj_cursor;        /* round-robin pick cursor */
+static _Atomic int crack_abort;     /* 'q' pressed in the interactive view */
+
+/* ---- live progress bars (one per SSID), interactive when stdin is a tty ---- */
 static volatile int prog_running;
-static uint64_t      prog_keyspace;      /* approximate total candidates */
+static uint64_t      prog_keyspace;      /* candidates per SSID (each iterates it) */
+static _Atomic int   ui_sel;             /* highlighted row (sjob index) */
+static _Atomic int   ui_scroll;          /* first visible row */
 
 static uint64_t count_lines(const char *path)
 {
@@ -1336,18 +1353,47 @@ static uint64_t crack_keyspace(char **files, int nfiles, int nrules,
     return ks;
 }
 
-/* Redraw one line per *SSID* (not per BSSID): the PMK is derived once per SSID
- * and shared across every BSSID that advertises it, so one bar per SSID is both
- * accurate and far less noisy than a bar per handshake. */
-static void prog_render(int *shown)
+/* How many table rows fit (leave room for a header + footer). */
+static int prog_visible_rows(void)
 {
-    if (*shown) fprintf(stderr, "\033[%dA", *shown);
-    uint64_t tried = (uint64_t)atomic_load(&c_tried);
+    struct winsize ws;
+    int rows = 24;
+    if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_row) rows = ws.ws_row;
+    int v = rows - 3;                      /* header + hint lines */
+    if (v < 1) v = 1;
+    if (v > n_sjobs) v = n_sjobs;
+    return v;
+}
+
+/* Redraw one line per *SSID* (the PMK is derived once per SSID and shared by
+ * every BSSID), with a scroll window, a highlighted row, and pause markers. */
+static void prog_render(int *shown, int interactive)
+{
+    if (*shown) fprintf(stderr, "\033[%dA", *shown);   /* cursor up over last frame */
     char ss[100];
-    const int W = 26;
+    const int W = 22;
+    int sel = atomic_load(&ui_sel);
+    int vis = n_sjobs ? prog_visible_rows() : 0;
+    int top = atomic_load(&ui_scroll);
+    if (sel < top) top = sel;
+    if (sel >= top + vis) top = sel - vis + 1;
+    if (top < 0) top = 0;
+    if (top > n_sjobs - vis) top = n_sjobs > vis ? n_sjobs - vis : 0;
+    atomic_store(&ui_scroll, top);
+
     int lines = 0;
-    for (int si = 0; si < n_cssid; si++) {
-        /* tally the handshakes (BSSIDs) under this SSID and how many are solved */
+    if (interactive) {
+        int act = 0; for (int i=0;i<n_sjobs;i++) if(!atomic_load(&sjobs[i].paused)&&!atomic_load(&sjobs[i].done)) act++;
+        fprintf(stderr, "\033[K  \033[1mcracking %d SSID(s)\033[0m  %d active  "
+                "\033[2m[\342\206\221\342\206\223 select  space pause  o solo  q stop]\033[0m\n",
+                n_sjobs, act);
+        lines++;
+    }
+    for (int r = 0; r < vis; r++) {
+        int j = top + r;
+        if (j >= n_sjobs) break;
+        sjob_t *sj = &sjobs[j];
+        int si = sj->si;
         int n = 0, done_n = 0; const char *pass = NULL;
         for (int t = 0; t < n_ctgt; t++) {
             ctgt_t *tg = &ctgt[t];
@@ -1355,37 +1401,93 @@ static void prog_render(int *shown)
             n++;
             if (atomic_load(&tg->solved)) { done_n++; if (!pass) pass = tg->pass; }
         }
-        if (n == 0) continue;                       /* SSID with no handshake to crack */
         ssidfmt(cssid[si].s, cssid[si].len, ss);
         int alldone = (done_n == n);
-        double f = alldone ? 1.0 : (prog_keyspace ? (double)tried/(double)prog_keyspace : 0.0);
+        uint64_t tr = (uint64_t)atomic_load(&sj->tried);
+        double f = alldone ? 1.0 : (prog_keyspace ? (double)tr/(double)prog_keyspace : 0.0);
         if (f > 1.0) f = 1.0;
         char bar[32]; int fill = (int)(f * W);
         for (int i = 0; i < W; i++) bar[i] = i < fill ? '#' : '-';
         bar[W] = 0;
-        char ap[16]; snprintf(ap, sizeof(ap), "%dx AP%s", n, n==1?"":"s");
-        if (alldone)
-            fprintf(stderr, "\033[K  %-16.16s %-6s [%s] CRACKED: %s\n", ss, ap, bar, pass?pass:"");
-        else if (done_n)
-            fprintf(stderr, "\033[K  %-16.16s %-6s [%s] %d/%d solved, %3d%%\n",
-                    ss, ap, bar, done_n, n, (int)(f*100));
-        else
-            fprintf(stderr, "\033[K  %-16.16s %-6s [%s] %3d%% %llu\n",
-                    ss, ap, bar, (int)(f*100), (unsigned long long)tried);
+        char ap[12]; snprintf(ap, sizeof(ap), "%dx AP%s", n, n==1?"":"s");
+        const char *cur = (interactive && j==sel) ? "\033[7m" : "";   /* reverse-video cursor */
+        const char *end = (interactive && j==sel) ? "\033[0m" : "";
+        char state[48];
+        if (alldone)                         snprintf(state,sizeof(state),"CRACKED: %s", pass?pass:"");
+        else if (atomic_load(&sj->paused))   snprintf(state,sizeof(state),"%3d%% PAUSED", (int)(f*100));
+        else if (atomic_load(&sj->done))     snprintf(state,sizeof(state),"%3d%% exhausted", (int)(f*100));
+        else if (done_n)                     snprintf(state,sizeof(state),"%d/%d solved %3d%%", done_n,n,(int)(f*100));
+        else                                 snprintf(state,sizeof(state),"%3d%%", (int)(f*100));
+        fprintf(stderr, "\033[K%s  %-16.16s %-6s [%s] %s%s\n", cur, ss, ap, bar, state, end);
         lines++;
     }
     *shown = lines;
     fflush(stderr);
 }
 
+/* Act on one keypress in the interactive crack view. */
+static void prog_key(int c, int c2, int c3)
+{
+    if (!n_sjobs) return;
+    int sel = atomic_load(&ui_sel);
+    if (c == 27 && c2 == '[') {                 /* arrow escape sequence */
+        if (c3 == 'A' && sel > 0) atomic_store(&ui_sel, sel-1);           /* up */
+        else if (c3 == 'B' && sel < n_sjobs-1) atomic_store(&ui_sel, sel+1); /* down */
+        return;
+    }
+    if (c == ' ') {                             /* toggle pause on the selected SSID */
+        int p = atomic_load(&sjobs[sel].paused);
+        atomic_store(&sjobs[sel].paused, !p);
+    } else if (c == 'o' || c == 'O') {          /* solo: pause all others (toggle) */
+        int others_paused = 1;
+        for (int i=0;i<n_sjobs;i++) if (i!=sel && !atomic_load(&sjobs[i].paused)) { others_paused=0; break; }
+        for (int i=0;i<n_sjobs;i++) atomic_store(&sjobs[i].paused, others_paused?0:(i!=sel));
+    } else if (c == 'q' || c == 'Q') {
+        atomic_store(&crack_abort, 1);
+    }
+}
+
+static struct termios g_saved_tio; static int g_tio_raw;
+static void prog_input_setup(void)
+{
+    struct termios t;
+    if (tcgetattr(0, &t) == 0) {
+        g_saved_tio = t;
+        t.c_lflag &= ~(ICANON | ECHO);
+        t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
+        if (tcsetattr(0, TCSANOW, &t) == 0) g_tio_raw = 1;
+    }
+}
+static void prog_input_restore(void)
+{
+    if (g_tio_raw) { tcsetattr(0, TCSANOW, &g_saved_tio); g_tio_raw = 0; }
+}
+
 static void *crack_progress(void *arg)
 {
     (void)arg;
     if (!isatty(2)) return NULL;          /* no bars when stderr isn't a terminal */
+    int interactive = isatty(0);          /* keyboard control needs a tty on stdin */
+    if (interactive) prog_input_setup();
     int shown = 0;
-    struct timespec ts = {0, 150*1000*1000};
-    while (prog_running) { prog_render(&shown); nanosleep(&ts, NULL); }
-    prog_render(&shown);                  /* final frame */
+    while (prog_running) {
+        /* poll stdin so key presses are handled promptly between redraws */
+        if (interactive) {
+            struct pollfd pfd = { .fd = 0, .events = POLLIN };
+            if (poll(&pfd, 1, 150) > 0 && (pfd.revents & POLLIN)) {
+                uint8_t buf[8]; int r = (int)read(0, buf, sizeof(buf));
+                for (int i = 0; i < r; i++) {
+                    if (buf[i]==27 && i+2<r && buf[i+1]=='[') { prog_key(27,'[',buf[i+2]); i+=2; }
+                    else prog_key(buf[i], 0, 0);
+                }
+            }
+        } else {
+            struct timespec ts = {0, 150*1000*1000}; nanosleep(&ts, NULL);
+        }
+        prog_render(&shown, interactive);
+    }
+    prog_render(&shown, interactive);     /* final frame */
+    if (interactive) prog_input_restore();
     return NULL;
 }
 
@@ -1482,49 +1584,70 @@ static void crack_scan_pcap(const char *path)
     munmap(base, st.st_size);
 }
 
+/* Pick the next SSID job to work on: round-robin across jobs that are neither
+ * paused nor done. Returns -1 if none are currently runnable. */
+static int sj_pick(void)
+{
+    for (int k = 0; k < n_sjobs; k++) {
+        int i = (int)((unsigned)atomic_fetch_add(&sj_cursor, 1) % (unsigned)n_sjobs);
+        if (!atomic_load(&sjobs[i].done) && !atomic_load(&sjobs[i].paused)) return i;
+    }
+    return -1;
+}
+
 static void *crack_worker(void *arg)
 {
     (void)arg;
     char batch[128][64];
     for (;;) {
-        if (atomic_load(&c_solved) >= n_ctgt) break;
-        int m = wd_candgen_next(&gen, batch, 128);
-        if (m == 0) break;
+        if (atomic_load(&crack_abort) || atomic_load(&c_solved) >= n_ctgt) break;
+        int pick = sj_pick();
+        if (pick < 0) {
+            /* all remaining jobs are paused (or everything is done) */
+            int anyleft = 0;
+            for (int i = 0; i < n_sjobs; i++) if (!atomic_load(&sjobs[i].done)) { anyleft = 1; break; }
+            if (!anyleft) break;
+            struct timespec ts = {0, 40*1000*1000}; nanosleep(&ts, NULL);   /* idle while paused */
+            continue;
+        }
+        sjob_t *sj = &sjobs[pick];
+        int si = sj->si;
+        int m = wd_candgen_next(&sj->gen, batch, 128);
+        if (m == 0) { atomic_store(&sj->done, 1); continue; }   /* this SSID exhausted */
         for (int b = 0; b < m; b++) {
             const char *cand = batch[b];
-            for (int si = 0; si < n_cssid; si++) {
-                int any = 0;
-                for (int t = 0; t < n_ctgt; t++)
-                    if (!atomic_load(&ctgt[t].solved) && ctgt[t].ssid_len==cssid[si].len &&
-                        !memcmp(ctgt[t].ssid,cssid[si].s,cssid[si].len)) { any=1; break; }
-                if (!any) continue;
-                uint8_t pmk[32];
-                if (wd_pbkdf2_pmk(cand, cssid[si].s, cssid[si].len, pmk) != 0) continue;
-                for (int t = 0; t < n_ctgt; t++) {
-                    ctgt_t *tg = &ctgt[t];
-                    if (atomic_load(&tg->solved)) continue;
-                    if (tg->ssid_len!=cssid[si].len || memcmp(tg->ssid,cssid[si].s,cssid[si].len)) continue;
-                    uint8_t ptk[64], mic[16];
-                    wd_derive_ptk(pmk, tg->akm?tg->akm:WD_AKM_PSK, tg->bssid, tg->sta,
-                                  tg->anonce, tg->snonce, ptk, 64);
-                    wd_eapol_mic(tg->ver, ptk, tg->eapol, tg->eapol_len, mic);
-                    if (memcmp(mic, tg->mic, 16) == 0) {
-                        pthread_mutex_lock(&res_lock);
-                        if (!atomic_load(&tg->solved)) {
-                            /* write pass/pmk before publishing solved, so the
-                             * progress thread never reads a torn passphrase */
-                            snprintf(tg->pass, sizeof(tg->pass), "%s", cand);
-                            memcpy(tg->pmk, pmk, 32);
-                            atomic_store(&tg->solved, 1);
-                            atomic_fetch_add(&c_solved, 1);
-                        }
-                        pthread_mutex_unlock(&res_lock);
+            uint8_t pmk[32];
+            if (wd_pbkdf2_pmk(cand, cssid[si].s, cssid[si].len, pmk) != 0) continue;
+            for (int t = 0; t < n_ctgt; t++) {
+                ctgt_t *tg = &ctgt[t];
+                if (atomic_load(&tg->solved)) continue;
+                if (tg->ssid_len!=cssid[si].len || memcmp(tg->ssid,cssid[si].s,cssid[si].len)) continue;
+                uint8_t ptk[64], mic[16];
+                wd_derive_ptk(pmk, tg->akm?tg->akm:WD_AKM_PSK, tg->bssid, tg->sta,
+                              tg->anonce, tg->snonce, ptk, 64);
+                wd_eapol_mic(tg->ver, ptk, tg->eapol, tg->eapol_len, mic);
+                if (memcmp(mic, tg->mic, 16) == 0) {
+                    pthread_mutex_lock(&res_lock);
+                    if (!atomic_load(&tg->solved)) {
+                        /* write pass/pmk before publishing solved, so the
+                         * progress thread never reads a torn passphrase */
+                        snprintf(tg->pass, sizeof(tg->pass), "%s", cand);
+                        memcpy(tg->pmk, pmk, 32);
+                        atomic_store(&tg->solved, 1);
+                        atomic_fetch_add(&c_solved, 1);
                     }
+                    pthread_mutex_unlock(&res_lock);
                 }
             }
         }
+        atomic_fetch_add(&sj->tried, (uint_least64_t)m);
         atomic_fetch_add(&c_tried, (uint_least64_t)m);
-        if (atomic_load(&c_solved) >= n_ctgt) break;
+        /* mark this SSID done once all its handshakes are solved */
+        int left = 0;
+        for (int t = 0; t < n_ctgt; t++)
+            if (!atomic_load(&ctgt[t].solved) && ctgt[t].ssid_len==cssid[si].len &&
+                !memcmp(ctgt[t].ssid,cssid[si].s,cssid[si].len)) { left = 1; break; }
+        if (!left) atomic_store(&sj->done, 1);
     }
     return NULL;
 }
@@ -1631,28 +1754,45 @@ static uint64_t crack_solve_targets(void)
     }
 
     if (atomic_load(&c_solved) < n_ctgt) {
-        memset(&gen, 0, sizeof(gen));
-        gen.use_patterns = !opt.no_patterns;
-        gen.files = files; gen.nfiles = nfiles;
-        gen.rules = rules; gen.nrules = nrules;
-        gen.mask = opt.mask;
-        for (int i=0;i<4;i++) gen.cs[i]=opt.cs[i];
-        gen.url_decode = opt.url_decode;
-        wd_candgen_start(&gen);
+        /* One candidate generator per SSID that still has an unsolved handshake,
+         * each independently positioned so a paused SSID resumes where it left
+         * off. The generators share the (read-only) files/rules arrays. */
+        sjobs = calloc(n_cssid ? n_cssid : 1, sizeof(sjob_t));
+        n_sjobs = 0;
+        for (int si = 0; si < n_cssid; si++) {
+            int unsolved = 0;
+            for (int t = 0; t < n_ctgt; t++)
+                if (!atomic_load(&ctgt[t].solved) && ctgt[t].ssid_len==cssid[si].len &&
+                    !memcmp(ctgt[t].ssid,cssid[si].s,cssid[si].len)) { unsolved = 1; break; }
+            if (!unsolved) continue;
+            sjob_t *sj = &sjobs[n_sjobs++];
+            sj->si = si;
+            sj->gen.use_patterns = !opt.no_patterns;
+            sj->gen.files = files; sj->gen.nfiles = nfiles;
+            sj->gen.rules = rules; sj->gen.nrules = nrules;
+            sj->gen.mask = opt.mask;
+            for (int i=0;i<4;i++) sj->gen.cs[i]=opt.cs[i];
+            sj->gen.url_decode = opt.url_decode;
+            wd_candgen_start(&sj->gen);
+        }
 
-        prog_keyspace = crack_keyspace(files, nfiles, nrules, opt.mask, opt.cs, !opt.no_patterns);
-        prog_running = 1;
-        pthread_t pth; int have_prog = (pthread_create(&pth, NULL, crack_progress, NULL) == 0);
+        if (n_sjobs > 0) {
+            atomic_store(&ui_sel, 0); atomic_store(&ui_scroll, 0); atomic_store(&crack_abort, 0);
+            prog_keyspace = crack_keyspace(files, nfiles, nrules, opt.mask, opt.cs, !opt.no_patterns);
+            prog_running = 1;
+            pthread_t pth; int have_prog = (pthread_create(&pth, NULL, crack_progress, NULL) == 0);
 
-        int nth = opt.threads>0?opt.threads:1;
-        pthread_t *th = malloc(sizeof(pthread_t)*nth);
-        for (int i=0;i<nth;i++) pthread_create(&th[i],NULL,crack_worker,NULL);
-        for (int i=0;i<nth;i++) pthread_join(th[i],NULL);
-        free(th);
+            int nth = opt.threads>0?opt.threads:1;
+            pthread_t *th = malloc(sizeof(pthread_t)*nth);
+            for (int i=0;i<nth;i++) pthread_create(&th[i],NULL,crack_worker,NULL);
+            for (int i=0;i<nth;i++) pthread_join(th[i],NULL);
+            free(th);
 
-        prog_running = 0;
-        if (have_prog) pthread_join(pth, NULL);
-        wd_candgen_free(&gen);
+            prog_running = 0;
+            if (have_prog) pthread_join(pth, NULL);
+            for (int i=0;i<n_sjobs;i++) wd_candgen_free(&sjobs[i].gen);
+        }
+        free(sjobs); sjobs = NULL; n_sjobs = 0;
     }
 
     for (int i=0;i<nfiles;i++) free(files[i]);

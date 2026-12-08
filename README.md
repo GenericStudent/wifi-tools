@@ -193,7 +193,22 @@ Several APs on one SSID therefore cost the same key search as one. When stderr
 is a terminal it shows a live progress bar **per SSID** (labelled `Nx APs`,
 percentage through the candidate keyspace, or `CRACKED: <pass>` once solved), and
 the results are grouped by SSID with a per-BSSID ✓/✗. Cracking is multithreaded
-(`-j`). Recovered PMKs and session keys land in the
+(`-j`).
+
+Each SSID gets its own candidate stream, so when the view is interactive (stdin
+is a terminal) you can steer the effort:
+
+| Key | Action |
+|-----|--------|
+| `↑` / `↓` | move the selection |
+| `space` | pause / resume the selected SSID |
+| `o` | solo — pause every other SSID (press again to resume all) |
+| `q` | stop cracking and report what's solved so far |
+
+Pausing an SSID frees its CPU for the others and **preserves its position** — it
+resumes exactly where it left off, never skipping candidates. So to throw the
+whole machine at one target, select it and press `o`. Recovered PMKs and session
+keys land in the
 store, so a later `wifi-decrypt capture.pcap` (no `-p`) decrypts straight away.
 Handshakes are key material, so they live in the same 0600 store. To skip
 cracking on a normal decrypt, pass `--no-patterns` and no `-W`/`--mask`.
