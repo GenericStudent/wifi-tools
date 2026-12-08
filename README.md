@@ -72,11 +72,27 @@ wifi-decrypt -k 0a1b...<64 hex>... capture.pcap
 
 # List everything the key store has learned, by usefulness
 wifi-decrypt --keys
+
+# Recurse a directory of captures, writing results into a separate tree
+wifi-decrypt -p 'mypassword' -O ./decrypted ./captures
 ```
 
 Default output is `<input>.dec.pcap`. Both classic **pcap** and **pcapng**
 inputs are accepted; output is always classic pcap with the same link-layer
 type (radiotap is preserved) and timestamp precision.
+
+**Directories as input.** Any input that is a directory is scanned
+**recursively** for capture files. Files are recognised by their **magic
+bytes** (pcap / pcapng), not their name, so `.cap`, `.pcap`, `.pcapng`, an odd
+extension or none at all are all picked up, and non-captures are skipped.
+Symlinks aren't followed, so the walk can't loop. With **`-O`/`--out-dir DIR`**
+each result is written to `DIR/<path-relative-to-the-input>.dec.pcap`, recreating
+the sub-tree (point `-O` at a directory *outside* the input so earlier results
+aren't rescanned). Without `-O`, each `<input>.dec.pcap` is written next to its
+source. `-o` (single output file) is only valid for a single input. PMKs
+recovered or loaded from the store are shared across every file in the run, and
+the store is saved once at the end. Directory input works with `--crack` too
+(every capture found is harvested for handshakes).
 
 Run `wifi-decrypt --help` for the full option list.
 
@@ -102,6 +118,13 @@ Ciphers: **CCMP (AES)** and **TKIP**, pairwise and group. Mixed configurations
 Deriving a session key needs the EAPOL 4-way handshake. But once derived, the
 keys are remembered in a small binary store (default
 `~/.wifi-decrypt/keystore`, mode 0600) and reused on later runs:
+
+> **Running the collector with `sudo`?** The default store path comes from
+> `$HOME`, which `sudo` sets to `/root` — so `sudo wifi-collector` writes
+> `/root/.wifi-decrypt/keystore`, while `wifi-decrypt` run as your normal user
+> reads `~/.wifi-decrypt/keystore` and finds nothing. The collector prints the
+> absolute store path at startup (and warns under `sudo`). To share one store,
+> either run both tools with `sudo`, or pass both the same `--store PATH`.
 
 * **PMK** per SSID — skips the expensive PBKDF2 next time, and lets you decrypt
   **without re-supplying the passphrase**.
@@ -163,9 +186,14 @@ In both modes candidates are tried in order of likelihood:
 5. **mask** — `--mask` brute-forces with `?l ?u ?d ?s ?a ?b` and custom charsets
    `?1..?4` (set via `-1`..`-4`), e.g. `-1 '?l?d' --mask '?1?1?1?1?1?1?1?1'`.
 
-Cracking is multithreaded (`-j`), and when stderr is a terminal it shows a live
-per-handshake progress bar (percentage through the candidate keyspace, or
-`CRACKED: <pass>` once solved). Recovered PMKs and session keys land in the
+Cracking works **per SSID, not per handshake**: the PMK is `PBKDF2(passphrase,
+SSID)`, so the expensive part is computed once per unique SSID and the result is
+then checked against every BSSID advertising that SSID (the cheap PTK/MIC step).
+Several APs on one SSID therefore cost the same key search as one. When stderr
+is a terminal it shows a live progress bar **per SSID** (labelled `Nx APs`,
+percentage through the candidate keyspace, or `CRACKED: <pass>` once solved), and
+the results are grouped by SSID with a per-BSSID ✓/✗. Cracking is multithreaded
+(`-j`). Recovered PMKs and session keys land in the
 store, so a later `wifi-decrypt capture.pcap` (no `-p`) decrypts straight away.
 Handshakes are key material, so they live in the same 0600 store. To skip
 cracking on a normal decrypt, pass `--no-patterns` and no `-W`/`--mask`.
@@ -298,14 +326,22 @@ sudo ./wifi-collector -i wlp2s0 -c 36                # lock to channel 36 (5180 
 sudo ./wifi-collector -i wlp2s0 -c 2437              # lock to 2437 MHz (channel 6)
 ```
 
-The TUI's **`CH` / `FREQ` columns** show the channel and centre frequency each
-SSID was last heard on — read from the capture's radiotap/PPI channel field
-when present (so it's correct even on replayed captures), otherwise the live
-tuned frequency. Handy for spotting a target's channel during a sweep, then
-pinning it with `-c`. `--channels` takes channel numbers or MHz, so you can
-watch a few known APs at once instead of the whole band. The AP table is
-**sorted by activity** (beacon + encrypted-frame counts, most active on top),
+The TUI's **`CH` / `FREQ` columns** show each AP's channel and centre frequency.
+The value is taken from the AP's **own beacon** (the DS Parameter Set, or the
+HT Operation IE on 5 GHz), which states its home channel — so it stays put
+instead of flickering as the radio hops past on adjacent channels. A channel in
+**brackets** (e.g. `[6]`) came from a beacon and is trustworthy; a **bare**
+number is a best-effort guess for an AP seen only in data frames (no beacon
+captured), taken from the radiotap/PPI channel or the tuned frequency. Handy for spotting a target's channel during a
+sweep, then pinning it with `-c`. `--channels` takes channel numbers or MHz, so
+you can watch a few known APs at once instead of the whole band. The AP table
+is **sorted by activity** (beacon + encrypted-frame counts, most active on top),
 with hysteresis so near-tied rows don't flicker in and out of position.
+
+**`--smart-dwell`** makes the hopper linger longer on channels that carried more
+traffic last cycle (up to 4× the base `--dwell`), while still visiting every
+channel each cycle so quiet ones stay tracked — you spend time where the action
+is without going blind to the rest of the band.
 
 To **reliably catch a specific AP's handshake**, lock (`-c`) to that AP's
 channel — while hopping you only hear a channel during its dwell, so a

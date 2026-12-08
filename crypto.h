@@ -78,4 +78,9 @@ int wd_tkip_decrypt(const uint8_t tk[16], const uint8_t ta[6],
 /* IEEE 802.3 CRC32 (used for TKIP ICV). */
 uint32_t wd_crc32(const uint8_t *data, size_t len);
 
+/* Free this thread's cached cipher context. Call from a worker just before it
+ * exits so repeated decrypt passes (e.g. one per file) don't leak a context
+ * per thread. Safe to call when none was allocated. */
+void wd_crypto_thread_cleanup(void);
+
 #endif

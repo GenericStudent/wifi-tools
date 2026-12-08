@@ -40,6 +40,7 @@ typedef struct {
     uint8_t     pmk_cli[32]; int have_pmk_cli;
     const char *in_path;
     const char *out_path;
+    const char *out_dir;    /* --out-dir: write decrypted pcaps under here */
     int   only_decrypted;   /* -d */
     int   ip_only;          /* -I: emit only frames carrying IPv4/IPv6 */
     int   verbose;          /* -v */
@@ -118,6 +119,17 @@ typedef struct {
     int m3_encrypted;
 } hs_t;
 static hs_t hss[1024]; static int n_hss;
+
+/* Drop all handshakes, freeing their per-handshake buffers (so processing many
+ * files in one run doesn't leak a frame/key-data copy per handshake per file). */
+static void hss_reset(void)
+{
+    for (int i = 0; i < n_hss; i++) {
+        free(hss[i].mic_frame); hss[i].mic_frame = NULL;
+        free(hss[i].m3_keydata); hss[i].m3_keydata = NULL;
+    }
+    n_hss = 0;
+}
 
 static hs_t *hs_get(const uint8_t bssid[6], const uint8_t sta[6])
 {
@@ -561,6 +573,7 @@ static void *worker(void *arg)
             process_record(ck, &r);
         ck->done = 1;
     }
+    wd_crypto_thread_cleanup();     /* free this thread's cipher ctx (no per-file leak) */
     return NULL;
 }
 
@@ -590,7 +603,7 @@ static void *pbk_worker(void *arg)
     return NULL;
 }
 
-static int run_decrypt(void);
+static int run_decrypt_one(const char *in_path, const char *out_path);
 static int run_crack(void);
 static void crack_augment_candidates(void);
 
@@ -602,9 +615,12 @@ static void usage(FILE *o)
     fprintf(o,
 "wifi-decrypt - decrypt WPA/WPA2-PSK captures with a known passphrase\n"
 "\n"
-"Usage: wifi-decrypt [options] <input.pcap|pcapng>\n"
+"Usage: wifi-decrypt [options] <input.pcap|pcapng|dir> [more...]\n"
 "       wifi-decrypt --keys [--store PATH]        (list stored keys, no input)\n"
-"       wifi-decrypt --crack [crack-opts] [pcap...]  (recover passphrases)\n"
+"       wifi-decrypt --crack [crack-opts] [pcap/dir...]  (recover passphrases)\n"
+"\n"
+"Inputs may be files or directories; directories are scanned recursively for\n"
+"capture files, detected by content (pcap/pcapng magic), regardless of name.\n"
 "\n"
 "Key options:\n"
 "  -p, --pass PHRASE     WiFi passphrase (repeatable; all are tried). SSID is\n"
@@ -613,7 +629,9 @@ static void usage(FILE *o)
 "                        -p 'spud3%%20' means the passphrase \"spud3 \"\n"
 "  -s, --ssid SSID       add/restrict a candidate SSID (repeatable)\n"
 "  -k, --pmk HEX         use a raw 32-byte PMK (64 hex chars) instead of -p\n"
-"  -o, --out FILE        output pcap (default: <input>.dec.pcap)\n"
+"  -o, --out FILE        output pcap for a single input (default <input>.dec.pcap)\n"
+"  -O, --out-dir DIR     write outputs under DIR, mirroring the input tree\n"
+"                        (<DIR>/<relative-path>.dec.pcap); use for many inputs\n"
 "  -d, --only-decrypted  write only frames that were decrypted\n"
 "  -I, --ip-only         write only frames carrying IPv4/IPv6 (drop management,\n"
 "                        control, ARP, EAPOL and other non-IP frames)\n"
@@ -658,6 +676,122 @@ static int hexparse(const char *s, uint8_t *out, int n)
     return 0;
 }
 
+/* ================================================================== */
+/* input discovery: recurse directories, detect captures by magic     */
+/* ================================================================== */
+typedef struct { char *in; char *out; } decjob_t;
+static decjob_t *g_jobs; static int g_njobs, g_capjobs;
+
+static void add_decjob(const char *in, const char *out)
+{
+    if (g_njobs >= g_capjobs) {
+        g_capjobs = g_capjobs ? g_capjobs * 2 : 16;
+        g_jobs = realloc(g_jobs, sizeof(*g_jobs) * g_capjobs);
+    }
+    g_jobs[g_njobs].in = strdup(in);
+    g_jobs[g_njobs].out = strdup(out);
+    g_njobs++;
+}
+
+/* True if the file begins with a pcap or pcapng magic number (any byte order).
+ * Detection is by content, so extension doesn't matter (.cap/.pcap/.pcapng/…). */
+static int is_capture_file(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    uint8_t m[4]; ssize_t n = read(fd, m, 4);
+    close(fd);
+    if (n < 4) return 0;
+    uint32_t v = (uint32_t)m[0] | (m[1] << 8) | (m[2] << 16) | ((uint32_t)m[3] << 24);
+    return v == 0xa1b2c3d4u || v == 0xa1b23c4du ||   /* pcap  LE (us / ns) */
+           v == 0xd4c3b2a1u || v == 0x4d3cb2a1u ||   /* pcap  BE (us / ns) */
+           v == 0x0a0d0d0au;                         /* pcapng SHB         */
+}
+
+/* mkdir -p the directory portion of a file path. Returns 0 on success. */
+static int mkparents(const char *file)
+{
+    char tmp[4200];
+    snprintf(tmp, sizeof(tmp), "%s", file);
+    char *slash = strrchr(tmp, '/');
+    if (!slash || slash == tmp) return 0;            /* no dir / root only */
+    *slash = 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = 0; if (mkdir(tmp, 0755) && errno != EEXIST) return -1; *p = '/'; }
+    }
+    if (mkdir(tmp, 0755) && errno != EEXIST) return -1;
+    return 0;
+}
+
+/* Output path for an input file: mirror the tree under --out-dir, else -o (for
+ * a single file), else alongside the input as <input>.dec.pcap. `relroot` is
+ * the scanned directory the file was found under (NULL for an explicit file). */
+static void decjob_out(const char *in, const char *relroot, char *out, size_t outsz)
+{
+    if (opt.out_dir) {
+        if (relroot) {
+            const char *rel = in + strlen(relroot);
+            while (*rel == '/') rel++;
+            snprintf(out, outsz, "%s/%s.dec.pcap", opt.out_dir, rel);
+        } else {
+            const char *b = strrchr(in, '/'); b = b ? b + 1 : in;
+            snprintf(out, outsz, "%s/%s.dec.pcap", opt.out_dir, b);
+        }
+    } else if (opt.out_path) {
+        snprintf(out, outsz, "%s", opt.out_path);
+    } else {
+        snprintf(out, outsz, "%s.dec.pcap", in);
+    }
+}
+
+/* Recurse `dir`, adding every capture file (by magic) as a job. Symlinks are
+ * not followed (lstat), so directory cycles can't trap the walk. */
+static void scan_dir(const char *root, const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d) { fprintf(stderr, "cannot open dir %s: %s\n", dir, strerror(errno)); return; }
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char p[4200];
+        snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+        struct stat stt;
+        if (lstat(p, &stt) != 0) continue;
+        if (S_ISDIR(stt.st_mode)) { scan_dir(root, p); continue; }
+        if (!S_ISREG(stt.st_mode)) continue;
+        /* never reprocess our own output: skip *.dec.pcap during a walk */
+        size_t nlen = strlen(de->d_name);
+        if (nlen >= 9 && !strcmp(de->d_name + nlen - 9, ".dec.pcap")) continue;
+        if (!is_capture_file(p)) continue;
+        char out[4200]; decjob_out(p, root, out, sizeof(out));
+        add_decjob(p, out);
+    }
+    closedir(d);
+}
+
+static int decjob_cmp(const void *a, const void *b)
+{ return strcmp(((const decjob_t *)a)->in, ((const decjob_t *)b)->in); }
+
+/* Expand the positional inputs into decode jobs: directories are walked
+ * recursively for capture files; plain files are taken as given. */
+static void build_jobs(void)
+{
+    for (int i = 0; i < opt.n_pcaps; i++) {
+        const char *in = opt.pcaps[i];
+        struct stat stt;
+        if (stat(in, &stt) != 0) { fprintf(stderr, "cannot stat %s: %s\n", in, strerror(errno)); continue; }
+        if (S_ISDIR(stt.st_mode)) {
+            char root[4096]; snprintf(root, sizeof(root), "%s", in);
+            size_t L = strlen(root); while (L > 1 && root[L-1] == '/') root[--L] = 0;
+            scan_dir(root, root);
+        } else {
+            char out[4200]; decjob_out(in, NULL, out, sizeof(out));
+            add_decjob(in, out);
+        }
+    }
+    if (g_njobs > 1) qsort(g_jobs, g_njobs, sizeof(*g_jobs), decjob_cmp);
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -668,6 +802,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a,"-s")||!strcmp(a,"--ssid")) { if(opt.n_ssids<64) opt.ssids[opt.n_ssids++]=NEXT(); }
         else if (!strcmp(a,"-k")||!strcmp(a,"--pmk")) { if(hexparse(NEXT(),opt.pmk_cli,32)){fprintf(stderr,"bad PMK hex\n");return 2;} opt.have_pmk_cli=1; }
         else if (!strcmp(a,"-o")||!strcmp(a,"--out")) opt.out_path = NEXT();
+        else if (!strcmp(a,"-O")||!strcmp(a,"--out-dir")) opt.out_dir = NEXT();
         else if (!strcmp(a,"-d")||!strcmp(a,"--only-decrypted")) opt.only_decrypted=1;
         else if (!strcmp(a,"-I")||!strcmp(a,"--ip-only")) opt.ip_only=1;
         else if (!strcmp(a,"-j")||!strcmp(a,"--threads")) opt.threads=atoi(NEXT());
@@ -732,6 +867,12 @@ int main(int argc, char **argv)
         if (did_action) wd_store_save(&store, opt.dry_run);
         wd_store_free(&store); return 0;
     }
+    if (opt.out_path && opt.out_dir) {
+        fprintf(stderr, "use either -o or --out-dir, not both\n");
+        wd_store_free(&store); return 2;
+    }
+    build_jobs();                       /* expand dirs → capture files (by magic) */
+
     if (opt.act_crack) {
         int rc = run_crack();
         if (did_action) { /* purge flags already applied above */ }
@@ -750,29 +891,59 @@ int main(int argc, char **argv)
     if (opt.n_pass == 0 && !opt.have_pmk_cli && store.n_pmk == 0 && !can_crack) {
         fprintf(stderr, "wifi-decrypt: no passphrase (-p), PMK (-k), stored keys, or crack source\n"
                         "(wordlist -W / --mask / built-in patterns) available\n");
-        return 2;
+        wd_store_free(&store); return 2;
     }
-    int rc = run_decrypt();
+    if (g_njobs == 0) { fprintf(stderr, "no capture files found in the given input(s)\n"); wd_store_free(&store); return 1; }
+    if (opt.out_path && g_njobs > 1) {
+        fprintf(stderr, "-o names a single output file but %d inputs were found; use --out-dir\n", g_njobs);
+        wd_store_free(&store); return 2;
+    }
+
+    int rc = 0, n_ok = 0;
+    for (int i = 0; i < g_njobs; i++) {
+        if (opt.out_dir && mkparents(g_jobs[i].out) != 0) {
+            fprintf(stderr, "cannot create output dir for %s: %s\n", g_jobs[i].out, strerror(errno));
+            rc = 1; continue;
+        }
+        if (g_njobs > 1) fprintf(stderr, "\n[%d/%d] %s\n", i + 1, g_njobs, g_jobs[i].in);
+        if (run_decrypt_one(g_jobs[i].in, g_jobs[i].out) == 0) n_ok++; else rc = 1;
+    }
+
+    /* store maintenance + save once, after all files */
+    wd_store_cleanup(&store, opt.max_age_days, opt.max_per_pair);
+    wd_store_save(&store, opt.dry_run);
+    if (store.enabled)
+        fprintf(stderr, "store: %u PMK, %u PTK, %u GTK (+%u new, %u expired)\n",
+                store.n_pmk, store.n_ptk, store.n_gtk,
+                store.added_pmk + store.added_ptk + store.added_gtk, store.expired);
+    if (g_njobs > 1)
+        fprintf(stderr, "processed %d file(s); %d decrypted some traffic\n", g_njobs, n_ok);
+
     wd_store_free(&store);
     return rc;
 }
 
-/* collect SSIDs + handshakes (sequential), derive keys, then decrypt (parallel) */
-static int run_decrypt(void)
+/* collect SSIDs + handshakes (sequential), derive keys, then decrypt (parallel).
+ * Processes one input file to one output path; callers may invoke it repeatedly
+ * (per file in a directory). Store cleanup/save is done once by the caller. */
+static int run_decrypt_one(const char *in_path, const char *out_path)
 {
-    int fd = open(opt.in_path, O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "cannot open %s: %s\n", opt.in_path, strerror(errno)); return 1; }
+    int fd = open(in_path, O_RDONLY);
+    if (fd < 0) { fprintf(stderr, "cannot open %s: %s\n", in_path, strerror(errno)); return 1; }
     struct stat st; fstat(fd, &st);
-    if (st.st_size <= 0) { fprintf(stderr, "empty file\n"); close(fd); return 1; }
+    if (st.st_size <= 0) { fprintf(stderr, "%s: empty file\n", in_path); close(fd); return 1; }
     uint8_t *base = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    if (base == MAP_FAILED) { fprintf(stderr, "mmap failed\n"); return 1; }
+    if (base == MAP_FAILED) { fprintf(stderr, "%s: mmap failed\n", in_path); return 1; }
 
     static cap_t cap; g_cap = &cap;
     if (cap_open(&cap, base, st.st_size) != 0) {
-        fprintf(stderr, "unrecognised capture format (not pcap/pcapng)\n");
+        fprintf(stderr, "%s: unrecognised capture format (not pcap/pcapng)\n", in_path);
         munmap(base, st.st_size); return 1;
     }
+
+    /* fresh per-file accumulators (PMKs persist across files via the store) */
+    n_nets = 0; n_cands = 0; n_ukeys = 0; n_gkeys = 0; hss_reset();
 
     /* explicit SSID candidates */
     for (int i = 0; i < opt.n_ssids; i++)
@@ -991,10 +1162,9 @@ static int run_decrypt(void)
 
     /* ---------- open output ---------- */
     char outpath[4200];
-    if (opt.out_path) snprintf(outpath, sizeof(outpath), "%s", opt.out_path);
-    else snprintf(outpath, sizeof(outpath), "%s.dec.pcap", opt.in_path);
+    snprintf(outpath, sizeof(outpath), "%s", out_path);
     FILE *of = fopen(outpath, "wb");
-    if (!of) { fprintf(stderr, "cannot write %s: %s\n", outpath, strerror(errno)); munmap(base, st.st_size); return 1; }
+    if (!of) { fprintf(stderr, "cannot write %s: %s\n", outpath, strerror(errno)); free(th); munmap(base, st.st_size); return 1; }
     uint8_t gh[24];
     uint32_t magic = cap.nano ? 0xa1b23c4du : 0xa1b2c3d4u;
     memcpy(gh,&magic,4); uint16_t vmaj=2,vmin=4; memcpy(gh+4,&vmaj,2); memcpy(gh+6,&vmin,2);
@@ -1048,7 +1218,7 @@ static int run_decrypt(void)
 
     /* ---------- report ---------- */
     fprintf(stderr, "== wifi-decrypt ==\n");
-    fprintf(stderr, "input : %s (%ld frames)\n", opt.in_path, total);
+    fprintf(stderr, "input : %s (%ld frames)\n", in_path, total);
     fprintf(stderr, "output: %s\n", outpath);
     if (n_nets) {
         fprintf(stderr, "networks:\n");
@@ -1088,13 +1258,13 @@ static int run_decrypt(void)
                 opt.ip_only ? " (IP-only)" : "",
                 opt.only_decrypted ? " (decrypted-only)" : "");
 
-    /* ---------- store maintenance + save ---------- */
-    wd_store_cleanup(&store, opt.max_age_days, opt.max_per_pair);
-    wd_store_save(&store, opt.dry_run);
-    if (store.enabled)
-        fprintf(stderr, "store: %u PMK, %u PTK, %u GTK (+%u new, %u expired)\n",
-                store.n_pmk, store.n_ptk, store.n_gtk,
-                store.added_pmk+store.added_ptk+store.added_gtk, store.expired);
+    /* free per-file allocations (the caller may process more files) */
+    free(th);
+    for (int i = 0; i < n_chunks; i++) {
+        free(chunks[i].udec); free(chunks[i].gdec);
+        free(chunks[i].ucipher); free(chunks[i].gcipher);
+    }
+    free(chunks); chunks = NULL; n_chunks = 0;
 
     munmap(base, st.st_size);
 
@@ -1166,29 +1336,45 @@ static uint64_t crack_keyspace(char **files, int nfiles, int nrules,
     return ks;
 }
 
-/* redraw one line per target, moving the cursor up over the previous frame */
+/* Redraw one line per *SSID* (not per BSSID): the PMK is derived once per SSID
+ * and shared across every BSSID that advertises it, so one bar per SSID is both
+ * accurate and far less noisy than a bar per handshake. */
 static void prog_render(int *shown)
 {
     if (*shown) fprintf(stderr, "\033[%dA", *shown);
     uint64_t tried = (uint64_t)atomic_load(&c_tried);
-    char bs[18], ss[100];
+    char ss[100];
     const int W = 26;
-    for (int t = 0; t < n_ctgt; t++) {
-        ctgt_t *tg = &ctgt[t];
-        macfmt(tg->bssid, bs); ssidfmt(tg->ssid, tg->ssid_len, ss);
-        int done = atomic_load(&tg->solved);
-        double f = done ? 1.0 : (prog_keyspace ? (double)tried/(double)prog_keyspace : 0.0);
+    int lines = 0;
+    for (int si = 0; si < n_cssid; si++) {
+        /* tally the handshakes (BSSIDs) under this SSID and how many are solved */
+        int n = 0, done_n = 0; const char *pass = NULL;
+        for (int t = 0; t < n_ctgt; t++) {
+            ctgt_t *tg = &ctgt[t];
+            if (tg->ssid_len != cssid[si].len || memcmp(tg->ssid, cssid[si].s, cssid[si].len)) continue;
+            n++;
+            if (atomic_load(&tg->solved)) { done_n++; if (!pass) pass = tg->pass; }
+        }
+        if (n == 0) continue;                       /* SSID with no handshake to crack */
+        ssidfmt(cssid[si].s, cssid[si].len, ss);
+        int alldone = (done_n == n);
+        double f = alldone ? 1.0 : (prog_keyspace ? (double)tried/(double)prog_keyspace : 0.0);
         if (f > 1.0) f = 1.0;
         char bar[32]; int fill = (int)(f * W);
         for (int i = 0; i < W; i++) bar[i] = i < fill ? '#' : '-';
         bar[W] = 0;
-        if (done)
-            fprintf(stderr, "\033[K  %-16.16s %s [%s] CRACKED: %s\n", ss, bs, bar, tg->pass);
+        char ap[16]; snprintf(ap, sizeof(ap), "%dx AP%s", n, n==1?"":"s");
+        if (alldone)
+            fprintf(stderr, "\033[K  %-16.16s %-6s [%s] CRACKED: %s\n", ss, ap, bar, pass?pass:"");
+        else if (done_n)
+            fprintf(stderr, "\033[K  %-16.16s %-6s [%s] %d/%d solved, %3d%%\n",
+                    ss, ap, bar, done_n, n, (int)(f*100));
         else
-            fprintf(stderr, "\033[K  %-16.16s %s [%s] %3d%% %llu\n",
-                    ss, bs, bar, (int)(f*100), (unsigned long long)tried);
+            fprintf(stderr, "\033[K  %-16.16s %-6s [%s] %3d%% %llu\n",
+                    ss, ap, bar, (int)(f*100), (unsigned long long)tried);
+        lines++;
     }
-    *shown = n_ctgt;
+    *shown = lines;
     fflush(stderr);
 }
 
@@ -1247,7 +1433,7 @@ static void crack_scan_pcap(const char *path)
         fprintf(stderr, "%s: unrecognised capture format\n", path);
         munmap(base, st.st_size); return;
     }
-    n_nets = 0; n_hss = 0;                         /* fresh per file */
+    n_nets = 0; hss_reset();                       /* fresh per file */
 
     size_t start_off = cap.is_ng ? 0 : cap.data_off;
     iter_t it; iter_init(&it, &cap, start_off, 0);
@@ -1537,14 +1723,16 @@ static int run_crack(void)
         crack_add_target(r->bssid, r->sta, r->ssid, r->ssid_len, r->akm, r->ver,
                          0, r->anonce, r->snonce, r->mic, r->eapol, r->eapol_len, 1);
     }
-    /* 2. targets from any pcaps on the command line */
-    for (int i = 0; i < opt.n_pcaps; i++) crack_scan_pcap(opt.pcaps[i]);
+    /* 2. targets from any pcaps on the command line (directories expanded) */
+    for (int i = 0; i < g_njobs; i++) crack_scan_pcap(g_jobs[i].in);
 
     if (n_ctgt == 0) {
         fprintf(stderr, "no handshakes to crack (store has none and no pcap supplied)\n");
         return 1;
     }
-    fprintf(stderr, "cracking %d handshake(s) across %d SSID(s)\n", n_ctgt, n_cssid);
+    fprintf(stderr, "cracking %d handshake(s) across %d unique SSID(s) "
+                    "(the key search runs once per SSID, then every matching BSSID is tried)\n",
+            n_ctgt, n_cssid);
 
     /* 3-4. solve with the full pipeline */
     uint64_t tried = crack_solve_targets();
@@ -1571,18 +1759,28 @@ static int run_crack(void)
     if (opt.use_store) for (uint32_t i=0;i<store.n_hs;i++)
         if (!(store.hs[i].flags & WD_HS_SOLVED)) store.hs[i].tries += tried;
 
-    /* 6. report */
+    /* 6. report, grouped by SSID (the key is per-SSID; BSSIDs just share it) */
     char bs[18], ss[100];
     int solved = atomic_load(&c_solved);
-    fprintf(stderr, "\n== crack results ==  %d/%d solved, %llu candidates tried\n",
-            solved, n_ctgt, (unsigned long long)tried);
-    for (int t = 0; t < n_ctgt; t++) {
-        ctgt_t *tg = &ctgt[t];
-        macfmt(tg->bssid, bs); ssidfmt(tg->ssid, tg->ssid_len, ss);
-        if (atomic_load(&tg->solved))
-            fprintf(stderr, "  [+] %-20s %s  ->  %s\n", ss, bs, tg->pass);
-        else
-            fprintf(stderr, "  [-] %-20s %s  (not found)\n", ss, bs);
+    fprintf(stderr, "\n== crack results ==  %d/%d handshake(s) solved across %d SSID(s), %llu candidates tried\n",
+            solved, n_ctgt, n_cssid, (unsigned long long)tried);
+    for (int si = 0; si < n_cssid; si++) {
+        const char *pass = NULL; int n = 0;
+        for (int t = 0; t < n_ctgt; t++) {
+            ctgt_t *tg = &ctgt[t];
+            if (tg->ssid_len!=cssid[si].len || memcmp(tg->ssid,cssid[si].s,cssid[si].len)) continue;
+            n++; if (atomic_load(&tg->solved) && !pass) pass = tg->pass;
+        }
+        if (n == 0) continue;
+        ssidfmt(cssid[si].s, cssid[si].len, ss);
+        if (pass) fprintf(stderr, "  [+] %-20s ->  %s   (%d AP%s)\n", ss, pass, n, n==1?"":"s");
+        else      fprintf(stderr, "  [-] %-20s (not found)   (%d AP%s)\n", ss, n, n==1?"":"s");
+        for (int t = 0; t < n_ctgt; t++) {
+            ctgt_t *tg = &ctgt[t];
+            if (tg->ssid_len!=cssid[si].len || memcmp(tg->ssid,cssid[si].s,cssid[si].len)) continue;
+            macfmt(tg->bssid, bs);
+            fprintf(stderr, "        %s %s\n", bs, atomic_load(&tg->solved)?"\xe2\x9c\x93":"\xe2\x9c\x97");
+        }
     }
 
     free(ctgt); ctgt=NULL; n_ctgt=cap_ctgt=0; n_cssid=0;

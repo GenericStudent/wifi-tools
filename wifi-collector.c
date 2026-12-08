@@ -80,6 +80,7 @@ static struct {
     int   lock_freq;        /* -c: lock to this frequency (MHz), 0 = hop */
     int   band;             /* --band: WIFI_BAND_* to scope hopping */
     int   dwell_ms;         /* --dwell: per-channel dwell while hopping */
+    int   smart_dwell;      /* --smart-dwell: linger longer on busier channels */
     int   chan_list[128]; int n_chan;  /* --channels: explicit hop set (MHz) */
     double replay_speed;    /* 0 = as fast as possible */
 } opt = { .outdir="wifi-captures", .use_store=1, .threads=0, .rotate_secs=3600,
@@ -105,7 +106,8 @@ typedef struct {
     uint8_t pmk[32];
     uint64_t beacons, data_frames, enc_frames, dec_frames, crack_tried;
     char pass[64];          /* recovered passphrase, if any */
-    int  freq;              /* MHz this network was last heard on */
+    int  freq;              /* MHz: the AP's channel */
+    int  freq_locked;       /* 1 = freq came from a beacon IE (authoritative) */
     time_t first_seen, last_seen;
 } net_t;
 static net_t nets[MAXNET]; static int n_nets;
@@ -590,8 +592,8 @@ static void process_frame(const uint8_t *pkt, uint32_t caplen, int linktype,
             net_t *nt=net_get(bssid);
             if (nt) {
                 nt->last_seen=time(NULL);
-                if (ffreq) nt->freq=ffreq;
                 if (h.subtype==8) nt->beacons++;
+                int ds_chan=0;
                 int off=h.hdrlen;
                 if (h.subtype==8||h.subtype==5) off+=12; else if(h.subtype==0) off+=4; else if(h.subtype==2) off+=10;
                 while ((uint32_t)off+2<=mlen) {
@@ -599,6 +601,8 @@ static void process_frame(const uint8_t *pkt, uint32_t caplen, int linktype,
                     if ((uint32_t)off+2+ln>mlen) break;
                     const uint8_t *d=mpdu+off+2;
                     if (id==0 && ln<=32 && ln>0 && nt->ssid_len==0) { memcpy(nt->ssid,d,ln); nt->ssid_len=ln; }
+                    else if (id==3  && ln>=1) ds_chan=d[0];             /* DS Parameter Set: home channel */
+                    else if (id==61 && ln>=1 && !ds_chan) ds_chan=d[0]; /* HT Operation: primary channel (5 GHz) */
                     else if (id==48) { rsn_info_t ri={nt->akm,nt->pairwise,nt->group,nt->sae}; dot11_parse_rsn(&ri,d,ln,0);
                                        nt->akm=ri.akm; nt->pairwise=ri.pairwise; nt->group=ri.group; nt->sae=ri.sae; }
                     else if (id==221 && ln>=4 && d[0]==0x00&&d[1]==0x50&&d[2]==0xf2&&d[3]==0x01) {
@@ -606,6 +610,11 @@ static void process_frame(const uint8_t *pkt, uint32_t caplen, int linktype,
                                        nt->akm=ri.akm; nt->pairwise=ri.pairwise; nt->group=ri.group; nt->sae=ri.sae; }
                     off+=2+ln;
                 }
+                /* The beacon states the AP's own channel: trust it and lock, so
+                 * the TUI stops flapping as we hop past on adjacent channels. */
+                int dsf = ds_chan ? wifi_chan_to_freq(ds_chan) : 0;
+                if (dsf) { nt->freq=dsf; nt->freq_locked=1; }
+                else if (!nt->freq_locked && ffreq) nt->freq=ffreq;
             }
             pthread_mutex_unlock(&g_lock);
         }
@@ -682,7 +691,7 @@ static void process_frame(const uint8_t *pkt, uint32_t caplen, int linktype,
     int cracked=0;
     pthread_mutex_lock(&g_lock);
     net_t *nt=net_get(bssid);
-    if (nt){ nt->data_frames++; nt->enc_frames++; nt->last_seen=time(NULL); if(ffreq) nt->freq=ffreq; cracked=nt->cracked; }
+    if (nt){ nt->data_frames++; nt->enc_frames++; nt->last_seen=time(NULL); if(ffreq && !nt->freq_locked && nt->freq==0) nt->freq=ffreq; cracked=nt->cracked; }
     pthread_mutex_unlock(&g_lock);
 
     if (!decode_protected(pkt, caplen, linktype, ts_sec, ts_frac) && !cracked)
@@ -766,14 +775,31 @@ static void *channel_hopper(void *arg)
 {
     (void)arg;
     if (g_hop_n <= 0) return NULL;
-    int i = 0;
-    int dwell = opt.dwell_ms > 0 ? opt.dwell_ms : 250;
-    while (!g_quit) {
-        int f = g_hop_freqs[i % g_hop_n];
+    int base = opt.dwell_ms > 0 ? opt.dwell_ms : 250;
+    /* Smart dwell: a channel's dwell grows with how much traffic it carried
+     * last cycle (an EMA of frames seen), capped at 4x base. Every channel is
+     * still visited each cycle (round-robin), so quiet ones stay tracked. */
+    double act[128] = {0};              /* per-channel frames/cycle, smoothed */
+    int max_mult = 4;
+    for (int i = 0; !g_quit; i++) {
+        int idx = i % g_hop_n;
+        int f = g_hop_freqs[idx];
         if (wifi_set_channel(opt.iface, f) == 0) atomic_store(&g_cur_freq, f);
-        i++;
+
+        int dwell = base;
+        if (opt.smart_dwell) {
+            double mult = 1.0 + act[idx] / 40.0;          /* +1x per ~40 frames/cycle */
+            if (mult > max_mult) mult = max_mult;
+            dwell = (int)(base * mult);
+        }
+
+        unsigned long long before = atomic_load(&st_captured);
         struct timespec t = { dwell/1000, (long)(dwell%1000)*1000000L };
         nanosleep(&t, NULL);
+        unsigned long long seen = atomic_load(&st_captured) - before;
+
+        /* EMA so a transient burst doesn't pin us, and quiet decays us back */
+        act[idx] = act[idx] * 0.6 + (double)seen * 0.4;
     }
     return NULL;
 }
@@ -944,8 +970,12 @@ static void tui_render(void)
     double rate = elapsed>0 ? (double)tried/elapsed : 0;
 
     int curf = atomic_load(&g_cur_freq);
-    char chan[24]="";
-    if (curf) snprintf(chan,sizeof(chan),"  %d MHz%s", curf, opt.lock_freq?"":" (hop)");
+    char chan[40]="";
+    if (curf) {
+        int cc = freq_to_chan(curf);
+        if (cc) snprintf(chan,sizeof(chan),"  ch %d (%d MHz)%s", cc, curf, opt.lock_freq?"":" hop");
+        else    snprintf(chan,sizeof(chan),"  %d MHz%s", curf, opt.lock_freq?"":" hop");
+    }
     o+=sprintf(out+o,"\x1b[1;36m wifi-collector \x1b[0m  src=%s%s  up %s  frames=%llu drop=%llu  decrypted=%llu written=%llu\x1b[K\n",
                opt.iface?opt.iface:opt.replay?opt.replay:"-", chan, dur, cap, drop, dec, wr);
 
@@ -959,7 +989,7 @@ static void tui_render(void)
     o+=sprintf(out+o,"\x1b[1m crack:\x1b[0m %s   tried=%llu  (%.0f/s)  threads=%d  wordfiles=%d\x1b[K\n",
                atomic_load(&crack_running)?"running":"idle", tried, rate, opt.threads, g_nwordfiles);
 
-    o+=sprintf(out+o,"\x1b[7m %-17s %-18s %-4s %-6s %-5s %-4s %-3s %8s %8s %8s \x1b[0m\x1b[K\n",
+    o+=sprintf(out+o,"\x1b[7m %-17s %-18s %-5s %-6s %-5s %-4s %-3s %8s %8s %8s \x1b[0m\x1b[K\n",
                "BSSID","SSID","CH","FREQ","CIPH","HS","KEY","BEACON","ENC","DEC");
     int table_rows = rows - 10; if (table_rows<3) table_rows=3;
     tui_reorder();
@@ -975,10 +1005,14 @@ static void tui_render(void)
         else if (nt->crack_exhausted) { kcol="\x1b[31m"; ktxt="NO!"; }
         else if (nt->have_hs)         { kcol="\x1b[33m"; ktxt="..."; }
         else                          { kcol="";         ktxt="-";   }
+        /* [n] = channel came from the AP's beacon (authoritative); bare n = a
+         * best-effort guess from the frame/tuned frequency. */
         char chs[8]; int ch=freq_to_chan(nt->freq);
-        if (ch) snprintf(chs,sizeof(chs),"%d",ch); else strcpy(chs,"-");
+        if (ch && nt->freq_locked) snprintf(chs,sizeof(chs),"[%d]",ch);
+        else if (ch)               snprintf(chs,sizeof(chs),"%d",ch);
+        else                       strcpy(chs,"-");
         char frs[8]; if (nt->freq) snprintf(frs,sizeof(frs),"%d",nt->freq); else strcpy(frs,"-");
-        o+=sprintf(out+o," %-17s %-18.18s %-4s %-6s %-5s %-4s %s%-3s\x1b[0m %8llu %8llu %8llu \x1b[K\n",
+        o+=sprintf(out+o," %-17s %-18.18s %-5s %-6s %-5s %-4s %s%-3s\x1b[0m %8llu %8llu %8llu \x1b[K\n",
                    bs, ss[0]?ss:"<hidden>", chs, frs, ci, nt->have_hs?"yes":"-", kcol, ktxt,
                    (unsigned long long)nt->beacons,(unsigned long long)nt->enc_frames,(unsigned long long)nt->dec_frames);
         shown++;
@@ -999,6 +1033,34 @@ static void tui_render(void)
 /* setup helpers                                                      */
 /* ================================================================== */
 static int cmpstr(const void*a,const void*b){return strcmp(*(const char**)a,*(const char**)b);}
+/* Format an integer with thousands separators, e.g. 100000 -> "100,000". */
+static void commafmt(unsigned long long v, char *out, size_t outsz)
+{
+    char tmp[32]; int n = snprintf(tmp, sizeof(tmp), "%llu", v);
+    int commas = (n - 1) / 3, j = 0;
+    for (int i = 0; i < n && (size_t)(j + 2) < outsz; i++) {
+        if (i && (n - i) % 3 == 0 && commas-- > 0) out[j++] = ',';
+        out[j++] = tmp[i];
+    }
+    out[j] = 0;
+}
+
+/* Count the usable WPA passphrases (8..63 chars, as the cracker filters them)
+ * in one wordlist file, so the load message can report a real total. */
+static unsigned long long count_passwords(const char *path)
+{
+    FILE *f=fopen(path,"r"); if(!f) return 0;
+    char line[256]; unsigned long long n=0;
+    while (fgets(line,sizeof(line),f)) {
+        size_t l=strlen(line);
+        while (l && (line[l-1]=='\n'||line[l-1]=='\r')) line[--l]=0;
+        if (opt.url_decode) { char dbuf[256]; if (wd_url_decode(line,dbuf,sizeof(dbuf))>=0) l=strlen(dbuf); }
+        if (l>=8 && l<=63) n++;
+    }
+    fclose(f);
+    return n;
+}
+
 static void load_wordfiles(void)
 {
     if (!opt.wordlist_dir) return;
@@ -1014,7 +1076,12 @@ static void load_wordfiles(void)
     }
     closedir(d);
     qsort(g_wordfiles,g_nwordfiles,sizeof(char*),cmpstr);
-    log_add("loaded %d wordlist file(s) from %s", g_nwordfiles, opt.wordlist_dir);
+
+    unsigned long long npw=0;
+    for (int i=0;i<g_nwordfiles;i++) npw += count_passwords(g_wordfiles[i]);
+    char npws[32]; commafmt(npw, npws, sizeof(npws));
+    log_add("loaded %s password%s from %d wordlist file%s in %s",
+            npws, npw==1?"":"s", g_nwordfiles, g_nwordfiles==1?"":"s", opt.wordlist_dir);
 }
 static void seed_from_store(void)
 {
@@ -1044,6 +1111,7 @@ static void usage(FILE*o){ fprintf(o,
 "      --band B     scope hopping to a band: 2.4 | 5 | 6 | both (default both)\n"
 "      --channels L hop only this set, e.g. --channels 1,6,36,149 (chans or MHz)\n"
 "      --dwell MS   per-channel dwell time while hopping (default 250)\n"
+"      --smart-dwell  linger longer on busy channels (still visits all of them)\n"
 "  -r FILE          replay a classic pcap instead of live capture\n"
 "  -W DIR           directory of password wordlist files\n"
 "  -w DIR           output directory for decrypted pcaps (default wifi-captures)\n"
@@ -1080,6 +1148,7 @@ int main(int argc, char **argv)
             else if(!strcmp(b,"both")||!strcmp(b,"all")) opt.band=WIFI_BAND_ANY;
             else { fprintf(stderr,"--band expects 2.4|5|6|both\n"); return 2; } }
         else if(!strcmp(a,"--dwell")) opt.dwell_ms=atoi(NX());
+        else if(!strcmp(a,"--smart-dwell")) opt.smart_dwell=1;
         else if(!strcmp(a,"--channels")) { char tmp[512]; snprintf(tmp,sizeof(tmp),"%s",NX());
             for(char*tok=strtok(tmp,",");tok&&opt.n_chan<128;tok=strtok(NULL,",")){
                 int f=wifi_chan_to_freq(atoi(tok)); if(f) opt.chan_list[opt.n_chan++]=f;
@@ -1101,6 +1170,18 @@ int main(int argc, char **argv)
 
     wd_store_init(&store, opt.store_path, opt.use_store);
     wd_store_load(&store);
+    if (store.enabled) {
+        log_add("key store: %s", store.path);
+        /* Monitor mode needs root, so this is usually run via sudo - which means
+         * the default store lands in root's home, not the invoking user's. Warn
+         * so `wifi-decrypt --crack` (run as that user) isn't pointed elsewhere. */
+        const char *su = getenv("SUDO_USER");
+        if (!opt.store_path && geteuid() == 0 && su && *su)
+            log_add("WARN: sudo - store is root's, not %s's; run wifi-decrypt with sudo, "
+                    "or pass both tools --store PATH to share one", su);
+    } else {
+        log_add("key store: disabled (--no-store)");
+    }
     seed_from_store();
     load_wordfiles();
     if (!opt.wordlist_dir && !opt.patterns_only)
@@ -1133,14 +1214,16 @@ int main(int argc, char **argv)
         } else if (opt.n_chan > 0) {
             g_hop_n = opt.n_chan < 128 ? opt.n_chan : 128;
             for (int i=0;i<g_hop_n;i++) g_hop_freqs[i]=opt.chan_list[i];
-            log_add("hopping %d selected channel(s), %d ms dwell", g_hop_n, opt.dwell_ms);
+            log_add("hopping %d selected channel(s), %d ms dwell%s", g_hop_n, opt.dwell_ms,
+                    opt.smart_dwell?" (smart)":"");
             do_hop = 1;
         } else {
             g_hop_n = wifi_list_freqs(opt.iface, opt.band, g_hop_freqs, 128);
             if (g_hop_n > 0) {
                 const char *bn = opt.band==WIFI_BAND_24?"2.4 GHz":opt.band==WIFI_BAND_5?"5 GHz":
                                  opt.band==WIFI_BAND_6?"6 GHz":"all bands";
-                log_add("hopping %d channel(s) on %s, %d ms dwell", g_hop_n, bn, opt.dwell_ms);
+                log_add("hopping %d channel(s) on %s, %d ms dwell%s", g_hop_n, bn, opt.dwell_ms,
+                        opt.smart_dwell?" (smart)":"");
                 do_hop = 1;
             } else {
                 log_add("WARN: no channels to hop (wrong band? need root?) - capturing on current channel");

@@ -192,7 +192,11 @@ void wd_rc4_keydata(const uint8_t key_iv[16], const uint8_t kek[16],
 /* One AES-CCM context per thread, reused across frames (CCM must be re-keyed
  * per message, but reusing the context avoids a malloc/free on the hot path). */
 static __thread EVP_CIPHER_CTX *ccm_ctx;
-static void ccm_cleanup(void) { }  /* ctx leaks at thread exit; process is short-lived */
+
+void wd_crypto_thread_cleanup(void)
+{
+    if (ccm_ctx) { EVP_CIPHER_CTX_free(ccm_ctx); ccm_ctx = NULL; }
+}
 
 int wd_ccmp_decrypt(const uint8_t tk[16],
                     const uint8_t nonce[13],
@@ -205,7 +209,7 @@ int wd_ccmp_decrypt(const uint8_t tk[16],
     const uint8_t *tag = data + ct_len;
 
     EVP_CIPHER_CTX *ctx = ccm_ctx;
-    if (!ctx) { ctx = ccm_ctx = EVP_CIPHER_CTX_new(); if (!ctx) return -1; (void)ccm_cleanup; }
+    if (!ctx) { ctx = ccm_ctx = EVP_CIPHER_CTX_new(); if (!ctx) return -1; }
 
     int ok = 0, outl = 0;
     if (EVP_DecryptInit_ex(ctx, EVP_aes_128_ccm(), NULL, NULL, NULL) == 1 &&
