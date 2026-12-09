@@ -43,6 +43,11 @@ int dot11_l2_offset(int linktype, const uint8_t *pkt, uint32_t caplen,
  * XChannel field), return it in MHz; otherwise 0. */
 int dot11_radiotap_freq(int linktype, const uint8_t *pkt, uint32_t caplen);
 
+/* Clear the "FCS present" flag in a link-layer header (radiotap / PPI) after the
+ * trailing FCS has been stripped, so a dissector doesn't chop payload as an FCS.
+ * Writes `pkt` in place; a no-op for link types without such a flag. */
+void dot11_clear_fcs_flag(int linktype, uint8_t *pkt, uint32_t caplen);
+
 /* For a data frame, resolve the AP (BSSID) and station (STA) addresses. */
 void dot11_bssid_sta(const dot11_t *h, uint8_t bssid[6], uint8_t sta[6]);
 

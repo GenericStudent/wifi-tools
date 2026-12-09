@@ -372,6 +372,10 @@ int wifi_enter_monitor(const char *ifname, int *changed, int *saved)
         return -1;
     }
     if (iface_set_up(ifname, 1) != 0) return -1;
+    /* Re-read the type: some drivers (notably Realtek rtl88xxau) accept the
+     * nl80211 command but don't actually switch, which would leave us capturing
+     * in managed mode and seeing almost no data frames. Treat that as failure. */
+    if (iface_iftype(ifname) != NL80211_IFTYPE_MONITOR) return -1;
     if (changed) *changed = 1;
     return 0;
 }
@@ -396,15 +400,12 @@ int wifi_chan_to_freq(int v)
     return 0;
 }
 
-int wifi_set_channel(const char *ifname, int freq_mhz)
+/* One SET_CHANNEL attempt. use_width=0 sends the legacy WIPHY_CHANNEL_TYPE
+ * attribute; use_width=1 sends the modern CHANNEL_WIDTH/CENTER_FREQ1 pair that
+ * some drivers (e.g. Realtek rtl88xxau) require instead. Returns the netlink
+ * error (0 = ok, negative errno on refusal), or -EIO if there was no reply. */
+static int nl_channel_try(int fd, int fam, unsigned ifindex, uint32_t freq, int use_width)
 {
-    if (freq_mhz <= 0) return -1;
-    int fd = nl_open();
-    if (fd < 0) return -1;
-    int fam = resolve_family(fd);
-    unsigned ifindex = if_nametoindex(ifname);
-    if (fam < 0 || !ifindex) { close(fd); return -1; }
-
     char buf[256]; memset(buf, 0, sizeof(buf));
     struct nlmsghdr *nh = (struct nlmsghdr*)buf;
     nh->nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
@@ -413,20 +414,42 @@ int wifi_set_channel(const char *ifname, int freq_mhz)
     nh->nlmsg_seq = 4;
     struct genlmsghdr *gh = (struct genlmsghdr*)NLMSG_DATA(nh);
     gh->cmd = NL80211_CMD_SET_CHANNEL; gh->version = 0;
-    uint32_t idx = ifindex, freq = (uint32_t)freq_mhz, noht = NL80211_CHAN_NO_HT;
+    uint32_t idx = ifindex;
     put_attr(nh, sizeof(buf), NL80211_ATTR_IFINDEX, 4, &idx);
     put_attr(nh, sizeof(buf), NL80211_ATTR_WIPHY_FREQ, 4, &freq);
-    put_attr(nh, sizeof(buf), NL80211_ATTR_WIPHY_CHANNEL_TYPE, 4, &noht);
-    if (send(fd, nh, nh->nlmsg_len, 0) < 0) { close(fd); return -1; }
+    if (use_width) {
+        uint32_t w = NL80211_CHAN_WIDTH_20_NOHT, c1 = freq;
+        put_attr(nh, sizeof(buf), NL80211_ATTR_CHANNEL_WIDTH, 4, &w);
+        put_attr(nh, sizeof(buf), NL80211_ATTR_CENTER_FREQ1, 4, &c1);
+    } else {
+        uint32_t noht = NL80211_CHAN_NO_HT;
+        put_attr(nh, sizeof(buf), NL80211_ATTR_WIPHY_CHANNEL_TYPE, 4, &noht);
+    }
+    if (send(fd, nh, nh->nlmsg_len, 0) < 0) return -errno;
+    char rb[4096]; int n = recv(fd, rb, sizeof(rb), 0);
+    if (n <= 0) return -EIO;
+    for (struct nlmsghdr *r=(struct nlmsghdr*)rb; NLMSG_OK(r,(unsigned)n); r=NLMSG_NEXT(r,n))
+        if (r->nlmsg_type == NLMSG_ERROR) {
+            struct nlmsgerr *e = (struct nlmsgerr*)NLMSG_DATA(r);
+            return e->error;                 /* 0 on ACK, negative errno on refusal */
+        }
+    return 0;
+}
 
-    char rb[4096]; int n = recv(fd, rb, sizeof(rb), 0); int rc = -1;
-    if (n > 0)
-        for (struct nlmsghdr *r=(struct nlmsghdr*)rb; NLMSG_OK(r,(unsigned)n); r=NLMSG_NEXT(r,n))
-            if (r->nlmsg_type == NLMSG_ERROR) {
-                struct nlmsgerr *e = (struct nlmsgerr*)NLMSG_DATA(r);
-                rc = e->error ? -1 : 0;
-                break;
-            }
+/* Returns 0 on success, else the negative errno the driver reported (so the
+ * caller can print a real reason instead of guessing "need root?"). */
+int wifi_set_channel(const char *ifname, int freq_mhz)
+{
+    if (freq_mhz <= 0) return -EINVAL;
+    int fd = nl_open();
+    if (fd < 0) return -EIO;
+    int fam = resolve_family(fd);
+    unsigned ifindex = if_nametoindex(ifname);
+    if (fam < 0 || !ifindex) { close(fd); return -ENODEV; }
+
+    int rc = nl_channel_try(fd, fam, ifindex, (uint32_t)freq_mhz, 0);
+    if (rc != 0)                              /* driver may reject legacy CHANNEL_TYPE */
+        rc = nl_channel_try(fd, fam, ifindex, (uint32_t)freq_mhz, 1);
     close(fd);
     return rc;
 }

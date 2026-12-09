@@ -85,14 +85,23 @@ type (radiotap is preserved) and timestamp precision.
 **recursively** for capture files. Files are recognised by their **magic
 bytes** (pcap / pcapng), not their name, so `.cap`, `.pcap`, `.pcapng`, an odd
 extension or none at all are all picked up, and non-captures are skipped.
-Symlinks aren't followed, so the walk can't loop. With **`-O`/`--out-dir DIR`**
-each result is written to `DIR/<path-relative-to-the-input>.dec.pcap`, recreating
-the sub-tree (point `-O` at a directory *outside* the input so earlier results
-aren't rescanned). Without `-O`, each `<input>.dec.pcap` is written next to its
-source. `-o` (single output file) is only valid for a single input. PMKs
-recovered or loaded from the store are shared across every file in the run, and
-the store is saved once at the end. Directory input works with `--crack` too
-(every capture found is harvested for handshakes).
+Symlinks aren't followed, so the walk can't loop. Output of a multi-file run
+goes one of three ways:
+
+* **`-O`/`--out-dir DIR`** — one result per input at
+  `DIR/<path-relative-to-the-input>.dec.pcap`, recreating the sub-tree (point
+  `-O` at a directory *outside* the input so earlier results aren't rescanned).
+* **`-o FILE`** — **merge** every decrypted frame from every input into one
+  pcap. The file is opened on the first frame (an all-miss run writes nothing),
+  with the link type of the first file that contributes; any later file whose
+  output link type differs can't share one pcap header, so it's skipped and
+  called out in the summary (use `--out-dir` for a mixed-link-type set).
+* **neither** — each `<input>.dec.pcap` is written next to its source.
+
+Every run ends with a per-file summary (decrypted / protected counts, skips)
+and run totals. PMKs recovered or loaded from the store are shared across every
+file in the run, and the store is saved once at the end. Directory input works
+with `--crack` too (every capture found is harvested for handshakes).
 
 Run `wifi-decrypt --help` for the full option list.
 
@@ -100,7 +109,8 @@ Run `wifi-decrypt --help` for the full option list.
 
 * Protected **data** frames that could be decrypted are rewritten with the
   Protected bit cleared, the cipher header (CCMP/TKIP IV) and trailing MIC/ICV
-  removed, and the FCS stripped (the radiotap FCS flag is cleared to match) —
+  removed, and the FCS stripped (the radiotap/PPI FCS-present flag is cleared to
+  match, so a dissector doesn't mistake payload for a frame check sequence) —
   so the payload starts cleanly at the LLC/SNAP header.
 * Everything else (beacons, EAPOL, management, control, and any frame that
   could not be decrypted) passes through unchanged. Use `-d` to emit **only**
@@ -247,7 +257,10 @@ as long as the passphrase does.
 
 To stderr: the networks seen (BSSID, SSID, cipher, WPA3 flagged), handshake
 status, and frame counts (total / protected / decrypted / failed /
-passthrough). Clear warnings are printed when:
+passthrough). When a handshake MIC verifies, a confirmation line names the
+source and the SSID it matched — `PASSPHRASE OK: "<pass>" verified for SSID
+"<ssid>"` for a `-p` passphrase, or `KEY OK: ...` for a stored or `-k` PMK
+(green on a terminal, plain when redirected). Clear warnings are printed when:
 
 * no EAPOL handshake was observed (can't derive keys);
 * a handshake was seen but the MIC didn't verify for any candidate SSID
@@ -358,6 +371,17 @@ traffic last cycle (up to 4× the base `--dwell`), while still visiting every
 channel each cycle so quiet ones stay tracked — you spend time where the action
 is without going blind to the rest of the band.
 
+**`--strict-channel`** (only with `-c`) hides and drops APs whose own beacon says
+they live on a *different* channel than the one you locked to. In the 2.4 GHz
+band channels are ~20–22 MHz wide but spaced only 5 MHz apart, so a radio parked
+on channel 2 still hears channel-1/3 neighbours bleeding in — that's normal
+physics, not a bug, and by default those APs appear (with their true,
+beacon-sourced `[channel]`) and their traffic is collected. `--strict-channel`
+restricts the collector to the locked channel: any AP whose beacon confirms a
+different channel is removed from the TUI, its handshakes are ignored, and its
+frames are left out of the output pcap. Frames with no channel information (bare
+data frames, no beacon seen) can't be attributed and still pass through.
+
 To **reliably catch a specific AP's handshake**, lock (`-c`) to that AP's
 channel — while hopping you only hear a channel during its dwell, so a
 reconnect on another channel can be missed. Use `-L` or a scanner to find the
@@ -389,14 +413,32 @@ What it does:
   Protected frames seen *before* the key is recovered are buffered and
   retro-decrypted the instant the crack lands, so nothing between the handshake
   and the crack is lost (buffer capped, oldest dropped under pressure).
+* **Raw capture (`-o FILE`)** — optionally save the *whole* raw, still-encrypted
+  capture (every frame verbatim, link header and FCS intact) to a single pcap,
+  independent of cracking or `--strict-channel`. The frame bytes are written
+  before the ring's drop/truncation, so the dump is a faithful copy you can
+  decrypt (or re-crack) later with `wifi-decrypt <file>`. The file is opened on
+  the first frame using its linktype (so nothing is created if no frame arrives).
+* **BSSID filter (`-b`/`--bssid MAC`)** — keep only frames involving the given
+  BSSID(s) and drop the rest at capture time, before they reach the ring, the
+  `-o` raw capture, or the processor. Repeatable, or a comma list
+  (`-b aa:bb:.. ,cc:dd:..`). A frame is kept if the BSSID appears in any of its
+  addresses (RA / TA / BSSID), so beacons, data to/from the AP and the EAPOL
+  handshake are all retained. Because far fewer frames are enqueued, the target's
+  frames are much less likely to be dropped under a busy-air flood — useful when
+  a single AP is the target even on a locked channel. The TUI header and the
+  exit line show a `filtered=` count.
 * **TUI** — full-screen live view: per-BSSID SSID, cipher, handshake/key state
   and beacon/encrypted/decrypted counts; a crack-progress line; the alert
   banner; and a scrolling event log. Press `q` to quit (also handles SIGINT).
 
 Options: `-L`/`--list-interfaces` (show Wi-Fi interfaces, monitor support and
 bands/channels, then exit), `-i` iface, `-c`/`--channel` (lock channel/freq),
-`--band` (scope hopping), `--dwell` (hop dwell ms), `-r` pcap, `-W` wordlist dir,
-`--url-decode` (percent-decode wordlist entries), `-w` out dir, `--rotate S`,
+`--band` (scope hopping), `--dwell` (hop dwell ms), `-b`/`--bssid MAC` (keep
+only these BSSIDs), `-r` pcap, `-W` wordlist dir,
+`--url-decode` (percent-decode wordlist entries), `-w` out dir,
+`-o`/`--raw-out FILE` (save the whole raw encrypted capture), `--strict-channel`
+(with `-c`, drop off-channel neighbours), `--rotate S`,
 `--patterns-only`, `--no-patterns`, `--store PATH` / `--no-store`, `-j N`,
 `--no-tui`, `--speed X` (replay pacing). See `wifi-collector --help`.
 

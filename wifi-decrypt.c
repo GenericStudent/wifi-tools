@@ -429,6 +429,24 @@ static int g_wave_hi;           /* workers stop at this chunk index (wave bound)
 static cap_t *g_cap;
 static int g_out_linktype;
 
+/* -o with several inputs: all decrypted frames go into one merged pcap. The
+ * file is opened lazily on the first frame (so an all-miss run writes nothing),
+ * with the linktype/precision of the first file that contributes; a later file
+ * whose output linktype differs can't share one classic-pcap header, so its
+ * frames are skipped (and reported). */
+static FILE *g_merge_fp;
+static int   g_merge_mode;          /* -o && g_njobs > 1 */
+static int   g_merge_lt = -1;       /* linktype fixed by the first contributor */
+static int   g_merge_open_failed;   /* fopen failed: stop trying */
+static const char *g_merge_path;
+
+/* per-file outcome, for the end-of-run summary */
+typedef struct {
+    const char *in, *out;
+    long total, prot, dec, emit;
+    int  verified, ok, contributed, skipped_merge;
+} filestat_t;
+
 /* append bytes to a chunk output buffer */
 static void out_put(chunk_t *ck, const void *d, size_t n)
 {
@@ -540,7 +558,11 @@ static void process_record(chunk_t *ck, const rec_t *r)
             /* rewrite: [l2 hdr | 802.11 hdr, Protected cleared | plaintext] */
             uint32_t pos = 0;
             memcpy(fbuf, r->pkt, l2); pos = l2;
-            if (flags_off >= 0 && flags_off < l2) fbuf[flags_off] &= ~0x10; /* FCS flag */
+            /* FCS was stripped from the MPDU, so clear the link header's
+             * FCS-present flag (radiotap or PPI); else a dissector eats 4
+             * payload bytes as a phantom FCS and mangles IP/TCP lengths. */
+            dot11_clear_fcs_flag(r->linktype, fbuf, l2);
+            (void)flags_off;
             memcpy(fbuf + pos, mpdu, h.hdrlen); fbuf[pos + 1] &= ~0x40; pos += h.hdrlen;
             memcpy(fbuf + pos, pbuf, plen); pos += plen;
             out_data = fbuf; out_len = pos;
@@ -606,7 +628,7 @@ static void *pbk_worker(void *arg)
     return NULL;
 }
 
-static int run_decrypt_one(const char *in_path, const char *out_path);
+static int run_decrypt_one(const char *in_path, const char *out_path, filestat_t *fs);
 static int run_crack(void);
 static void crack_augment_candidates(void);
 
@@ -632,7 +654,8 @@ static void usage(FILE *o)
 "                        -p 'spud3%%20' means the passphrase \"spud3 \"\n"
 "  -s, --ssid SSID       add/restrict a candidate SSID (repeatable)\n"
 "  -k, --pmk HEX         use a raw 32-byte PMK (64 hex chars) instead of -p\n"
-"  -o, --out FILE        output pcap for a single input (default <input>.dec.pcap)\n"
+"  -o, --out FILE        output pcap (default <input>.dec.pcap); with several\n"
+"                        inputs, merges all decrypted frames into this one file\n"
 "  -O, --out-dir DIR     write outputs under DIR, mirroring the input tree\n"
 "                        (<DIR>/<relative-path>.dec.pcap); use for many inputs\n"
 "  -d, --only-decrypted  write only frames that were decrypted\n"
@@ -897,20 +920,18 @@ int main(int argc, char **argv)
         wd_store_free(&store); return 2;
     }
     if (g_njobs == 0) { fprintf(stderr, "no capture files found in the given input(s)\n"); wd_store_free(&store); return 1; }
-    if (opt.out_path && g_njobs > 1) {
-        fprintf(stderr, "-o names a single output file but %d inputs were found; use --out-dir\n", g_njobs);
-        wd_store_free(&store); return 2;
-    }
 
+    /* -o with several inputs: merge every decrypted frame into one pcap. A
+     * single input with -o keeps the simple per-file path. */
+    g_merge_mode = (opt.out_path && g_njobs > 1);
+
+    filestat_t *fss = calloc(g_njobs, sizeof(*fss));
     int rc = 0, n_ok = 0;
     for (int i = 0; i < g_njobs; i++) {
-        if (opt.out_dir && mkparents(g_jobs[i].out) != 0) {
-            fprintf(stderr, "cannot create output dir for %s: %s\n", g_jobs[i].out, strerror(errno));
-            rc = 1; continue;
-        }
         if (g_njobs > 1) fprintf(stderr, "\n[%d/%d] %s\n", i + 1, g_njobs, g_jobs[i].in);
-        if (run_decrypt_one(g_jobs[i].in, g_jobs[i].out) == 0) n_ok++; else rc = 1;
+        if (run_decrypt_one(g_jobs[i].in, g_jobs[i].out, &fss[i]) == 0) n_ok++; else rc = 1;
     }
+    if (g_merge_fp) { fclose(g_merge_fp); g_merge_fp = NULL; }
 
     /* store maintenance + save once, after all files */
     wd_store_cleanup(&store, opt.max_age_days, opt.max_per_pair);
@@ -919,9 +940,32 @@ int main(int argc, char **argv)
         fprintf(stderr, "store: %u PMK, %u PTK, %u GTK (+%u new, %u expired)\n",
                 store.n_pmk, store.n_ptk, store.n_gtk,
                 store.added_pmk + store.added_ptk + store.added_gtk, store.expired);
-    if (g_njobs > 1)
-        fprintf(stderr, "processed %d file(s); %d decrypted some traffic\n", g_njobs, n_ok);
 
+    /* ---------- end-of-run summary (multi-file) ---------- */
+    if (g_njobs > 1) {
+        long t_dec = 0, t_prot = 0, t_frames = 0; int n_skipped = 0;
+        fprintf(stderr, "\n================== summary: %d files ==================\n", g_njobs);
+        for (int i = 0; i < g_njobs; i++) {
+            filestat_t *f = &fss[i];
+            t_dec += f->dec; t_prot += f->prot; t_frames += f->total;
+            const char *tag = "";
+            if (f->skipped_merge) { tag = "  SKIPPED (link type differs)"; n_skipped++; }
+            else if (f->dec == 0 && f->verified == 0) tag = "  (no verified handshake)";
+            else if (f->dec == 0)                     tag = "  (verified, but no frames decrypted)";
+            fprintf(stderr, "  dec=%-7ld prot=%-7ld  %s%s\n", f->dec, f->prot, f->in, tag);
+        }
+        fprintf(stderr, "  ----------------------------------------------------\n");
+        fprintf(stderr, "  files: %d of %d decrypted traffic\n", n_ok, g_njobs);
+        if (n_skipped)
+            fprintf(stderr, "  %d file(s) skipped in merged output (mixed link types; use --out-dir)\n", n_skipped);
+        fprintf(stderr, "  totals: %ld decrypted, %ld protected, %ld frames\n", t_dec, t_prot, t_frames);
+        if (g_merge_mode) {
+            if (g_merge_path) fprintf(stderr, "  merged output: %s\n", g_merge_path);
+            else              fprintf(stderr, "  merged output: (nothing decrypted - no file written)\n");
+        }
+    }
+
+    free(fss);
     wd_store_free(&store);
     return rc;
 }
@@ -929,7 +973,7 @@ int main(int argc, char **argv)
 /* collect SSIDs + handshakes (sequential), derive keys, then decrypt (parallel).
  * Processes one input file to one output path; callers may invoke it repeatedly
  * (per file in a directory). Store cleanup/save is done once by the caller. */
-static int run_decrypt_one(const char *in_path, const char *out_path)
+static int run_decrypt_one(const char *in_path, const char *out_path, filestat_t *fs)
 {
     int fd = open(in_path, O_RDONLY);
     if (fd < 0) { fprintf(stderr, "cannot open %s: %s\n", in_path, strerror(errno)); return 1; }
@@ -1059,6 +1103,10 @@ static int run_decrypt_one(const char *in_path, const char *out_path)
     int matched_ssid = 0, hs_complete = 0, hs_verified = 0, saw_sae = 0;
     for (int i = 0; i < n_nets; i++) if (nets[i].sae) saw_sae = 1;
 
+    /* which (SSID, source) pairs a handshake actually confirmed, deduped by SSID,
+     * so a correct -p / -k / stored PMK gets explicit feedback in the report. */
+    char vmatch_ssid[32][40]; int vmatch_passidx[32], vmatch_store[32], n_vmatch = 0;
+
     for (int i = 0; i < n_hss; i++) {
         hs_t *hs = &hss[i];
         if (!hs->have_anonce || !hs->have_snonce || !hs->have_mic) continue;
@@ -1083,6 +1131,19 @@ static int run_decrypt_one(const char *in_path, const char *out_path)
         if (found < 0) continue;
         hs_verified++;
         matched_ssid = 1; (void)matched_ssid;
+
+        /* record the confirmed (SSID, source) for a clear report line */
+        if (n_vmatch < 32) {
+            char vs[40]; ssidfmt(cands[found].ssid, cands[found].ssid_len, vs);
+            int dup = 0;
+            for (int v = 0; v < n_vmatch; v++) if (!strcmp(vmatch_ssid[v], vs)) { dup = 1; break; }
+            if (!dup) {
+                snprintf(vmatch_ssid[n_vmatch], sizeof(vmatch_ssid[0]), "%s", vs);
+                vmatch_passidx[n_vmatch] = cands[found].from_store ? -1 : cands[found].pass_idx;
+                vmatch_store[n_vmatch]   = cands[found].from_store;
+                n_vmatch++;
+            }
+        }
 
         /* a verified handshake confirms this PMK for this SSID: record it */
         if (cands[found].ssid_len)
@@ -1163,17 +1224,16 @@ static int run_decrypt_one(const char *in_path, const char *out_path)
     int nt = opt.threads; if (nt > n_chunks) nt = n_chunks; if (nt < 1) nt = 1;
     pthread_t *th = malloc(sizeof(pthread_t)*nt);
 
-    /* ---------- open output ---------- */
+    /* ---------- output (opened lazily on the first frame) ---------- */
     char outpath[4200];
     snprintf(outpath, sizeof(outpath), "%s", out_path);
-    FILE *of = fopen(outpath, "wb");
-    if (!of) { fprintf(stderr, "cannot write %s: %s\n", outpath, strerror(errno)); free(th); munmap(base, st.st_size); return 1; }
     uint8_t gh[24];
     uint32_t magic = cap.nano ? 0xa1b23c4du : 0xa1b2c3d4u;
     memcpy(gh,&magic,4); uint16_t vmaj=2,vmin=4; memcpy(gh+4,&vmaj,2); memcpy(gh+6,&vmin,2);
     memset(gh+8,0,8); uint32_t snap=262144; memcpy(gh+16,&snap,4);
     uint32_t lt=g_out_linktype; memcpy(gh+20,&lt,4);
-    fwrite(gh,1,24,of);
+    FILE *of = NULL;                  /* per-file handle (non-merge mode) */
+    int open_failed = 0, created = 0, contributed = 0, skipped_merge = 0;
 
     /* ---------- decrypt + write in waves (bounds memory to ~2*threads chunks) ---------- */
     long tot=0,prot=0,duni=0,dgrp=0,fail=0,pass=0,emit=0;
@@ -1185,7 +1245,33 @@ static int run_decrypt_one(const char *in_path, const char *out_path)
         for (int i = 0; i < nt; i++) pthread_create(&th[i], NULL, worker, NULL);
         for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
         for (int i = base_i; i < hi; i++) {
-            if (chunks[i].out_len) fwrite(chunks[i].out, 1, chunks[i].out_len, of);
+            if (chunks[i].out_len && !open_failed && !skipped_merge) {
+                if (g_merge_mode) {               /* all inputs -> one merged pcap */
+                    if (!g_merge_fp && !g_merge_open_failed) {   /* first frame of the whole run */
+                        g_merge_fp = fopen(outpath, "wb");
+                        if (!g_merge_fp) { fprintf(stderr, "cannot write %s: %s\n", outpath, strerror(errno)); g_merge_open_failed = 1; }
+                        else { fwrite(gh, 1, 24, g_merge_fp); g_merge_lt = g_out_linktype; g_merge_path = out_path; }
+                    }
+                    if (g_merge_open_failed) open_failed = 1;
+                    else if (g_out_linktype != g_merge_lt) {    /* can't share one pcap header */
+                        fprintf(stderr, "skipping %s in merged output: link type %d differs from %d (use --out-dir)\n",
+                                in_path, g_out_linktype, g_merge_lt);
+                        skipped_merge = 1;
+                    } else { fwrite(chunks[i].out, 1, chunks[i].out_len, g_merge_fp); contributed = 1; }
+                } else {
+                    if (!of) {               /* first bytes: create dirs + file now */
+                        if (opt.out_dir && mkparents(outpath) != 0) {
+                            fprintf(stderr, "cannot create output dir for %s: %s\n", outpath, strerror(errno));
+                            open_failed = 1;
+                        } else {
+                            of = fopen(outpath, "wb");
+                            if (!of) { fprintf(stderr, "cannot write %s: %s\n", outpath, strerror(errno)); open_failed = 1; }
+                            else { fwrite(gh, 1, 24, of); created = 1; }
+                        }
+                    }
+                    if (of) { fwrite(chunks[i].out, 1, chunks[i].out_len, of); contributed = 1; }
+                }
+            }
             tot+=chunks[i].n_total; prot+=chunks[i].n_protected;
             duni+=chunks[i].n_dec_uni; dgrp+=chunks[i].n_dec_grp;
             fail+=chunks[i].n_fail; pass+=chunks[i].n_pass; emit+=chunks[i].n_emit;
@@ -1194,7 +1280,7 @@ static int run_decrypt_one(const char *in_path, const char *out_path)
             free(chunks[i].out); chunks[i].out = NULL;
         }
     }
-    fclose(of);
+    if (of) { fclose(of); of = NULL; }   /* merged file is closed once by the caller */
 
     /* resolve the cipher that actually worked, and write back into the store */
     for (int i = 0; i < n_ukeys; i++) {
@@ -1222,7 +1308,14 @@ static int run_decrypt_one(const char *in_path, const char *out_path)
     /* ---------- report ---------- */
     fprintf(stderr, "== wifi-decrypt ==\n");
     fprintf(stderr, "input : %s (%ld frames)\n", in_path, total);
-    fprintf(stderr, "output: %s\n", outpath);
+    if (g_merge_mode) {
+        if (contributed)        fprintf(stderr, "output: merged -> %s\n", outpath);
+        else if (skipped_merge) fprintf(stderr, "output: (skipped - link type differs from merged file)\n");
+        else                    fprintf(stderr, "output: (nothing to merge)\n");
+    } else {
+        if (created) fprintf(stderr, "output: %s\n", outpath);
+        else         fprintf(stderr, "output: (nothing to write - no file created)\n");
+    }
     if (n_nets) {
         fprintf(stderr, "networks:\n");
         for (int i = 0; i < n_nets; i++) {
@@ -1233,6 +1326,17 @@ static int run_decrypt_one(const char *in_path, const char *out_path)
             fprintf(stderr, "  %s  SSID=\"%s\"  cipher=%s%s\n", bs, ss, pw, nets[i].sae?"  [WPA3-SAE: cannot decrypt]":"");
         }
     }
+    { const char *G = isatty(2) ? "\033[32m" : "", *R = isatty(2) ? "\033[0m" : "";
+      for (int v = 0; v < n_vmatch; v++) {
+        if (vmatch_passidx[v] >= 0)
+            fprintf(stderr, "%sPASSPHRASE OK%s: \"%s\" verified for SSID \"%s\"\n",
+                    G, R, opt.passphrases[vmatch_passidx[v]], vmatch_ssid[v]);
+        else if (vmatch_store[v])
+            fprintf(stderr, "%sKEY OK%s: stored PMK verified for SSID \"%s\"\n", G, R, vmatch_ssid[v]);
+        else
+            fprintf(stderr, "%sKEY OK%s: supplied PMK (-k) verified for SSID \"%s\"\n", G, R, vmatch_ssid[v]);
+      } }
+
     if (saw_sae)
         fprintf(stderr, "warning: WPA3-SAE network(s) present cannot be decrypted with a passphrase alone\n");
 
@@ -1272,6 +1376,13 @@ static int run_decrypt_one(const char *in_path, const char *out_path)
     munmap(base, st.st_size);
 
     long decrypted = duni + dgrp;
+    if (fs) {
+        fs->in = in_path; fs->out = out_path;
+        fs->total = tot; fs->prot = prot; fs->dec = decrypted; fs->emit = emit;
+        fs->verified = hs_verified; fs->contributed = contributed;
+        fs->skipped_merge = skipped_merge; fs->ok = decrypted > 0;
+    }
+    if (open_failed) return 1;          /* could not write what we decrypted */
     return decrypted > 0 ? 0 : 1;
 }
 

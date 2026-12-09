@@ -105,6 +105,31 @@ int dot11_l2_offset(int linktype, const uint8_t *pkt, uint32_t caplen,
     return -1;
 }
 
+/* Clear the "FCS present" indication in a copied link-layer header, for use
+ * when the trailing FCS has been stripped from the frame (e.g. after decrypt).
+ * Covers radiotap (Flags bit 0x10) and PPI (802.11-Common Flags bit 0x0001);
+ * other link types carry no such flag. `pkt` is written in place. */
+void dot11_clear_fcs_flag(int linktype, uint8_t *pkt, uint32_t caplen)
+{
+    if (linktype == DLT_RADIOTAP) {
+        int fcs, fo;
+        dot11_l2_offset(linktype, pkt, caplen, &fcs, &fo);
+        if (fo >= 0 && (uint32_t)fo < caplen) pkt[fo] &= ~0x10;
+    } else if (linktype == DLT_PPI) {
+        if (caplen < 8) return;
+        uint16_t hlen = rd16le(pkt + 2);
+        if (hlen > caplen || hlen < 8) return;
+        size_t o = 8;
+        while (o + 4 <= hlen) {
+            uint16_t ftype = rd16le(pkt + o), flen = rd16le(pkt + o + 2);
+            size_t fdata = o + 4;
+            if (fdata + flen > hlen) break;
+            if (ftype == 2 && flen >= 20) pkt[fdata + 8] &= ~0x01;   /* FCS-present bit */
+            o = fdata + flen;
+        }
+    }
+}
+
 int dot11_radiotap_freq(int linktype, const uint8_t *pkt, uint32_t caplen)
 {
     if (linktype == DLT_PPI) { int f = 0; ppi_common(pkt, caplen, NULL, &f); return f; }
