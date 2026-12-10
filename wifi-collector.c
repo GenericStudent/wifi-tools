@@ -114,6 +114,9 @@ static char g_esp_chans[64];                         /* roster's channel summary
 static _Atomic int g_pin_freq;        /* !=0: hopper/lock pins here (set by the lock prompt) */
 static _Atomic int g_prompt_freq;     /* !=0: TUI is asking whether to pin collection here */
 static char g_prompt_ssid[40];        /* SSID for that prompt, under g_lock */
+static uint8_t g_prompt_bssid[6];     /* BSSID for that prompt, under g_lock: the lock
+                                       * channel is re-resolved from this AP's broadcast-
+                                       * confirmed channel, not a frozen/stale value */
 
 /* ================================================================== */
 /* shared state (g_lock)                                              */
@@ -559,6 +562,21 @@ static void derive_session_keys(int ni, const uint8_t pmk[32])
     }
 }
 
+/* Offer to pin local collection onto a coordinator-sourced AP. The channel
+ * itself is NOT frozen here: we record the BSSID and re-resolve the channel
+ * from this AP's broadcast-confirmed channel (nt->freq, set authoritatively by
+ * beacons/SEEN) at prompt-display and lock time. An ESP sensor hops, and the
+ * channel it reports alongside a handshake is often stale by the time it gets
+ * to us, so it must never decide the lock. g_lock held by the caller. */
+static void offer_channel_lock(const net_t *nt, const char *ss)
+{
+    if (!(nt->from_coordinator && opt.iface && !opt.replay && nt->freq && !atomic_load(&g_pin_freq)))
+        return;
+    memcpy(g_prompt_bssid, nt->bssid, 6);
+    atomic_store(&g_prompt_freq, nt->freq);
+    snprintf(g_prompt_ssid, sizeof(g_prompt_ssid), "%s", ss);
+}
+
 static void install_pmk_and_keys(int net_idx, const uint8_t pmk[32], const char *pass)
 {
     char ss[40], bs[18];
@@ -579,10 +597,7 @@ static void install_pmk_and_keys(int net_idx, const uint8_t pmk[32], const char 
     derive_session_keys(net_idx, pmk);
     /* a coordinator-sourced network just became crackable on another channel:
      * offer to pin local collection onto it (answered in the main loop). */
-    if (nt->from_coordinator && opt.iface && !opt.replay && nt->freq && !atomic_load(&g_pin_freq)) {
-        atomic_store(&g_prompt_freq, nt->freq);
-        snprintf(g_prompt_ssid, sizeof(g_prompt_ssid), "%s", ss);
-    }
+    offer_channel_lock(nt, ss);
     pthread_mutex_unlock(&g_lock);
     atomic_store(&keys_changed, 1);
     if (pass) alert_set("CRACKED  \"%s\" (%s)  passphrase: %s", ss, bs, pass);
@@ -676,7 +691,12 @@ static void coordinator_hs(const char *a)
     if (!nt) { pthread_mutex_unlock(&g_lock); return; }
     nt->from_coordinator=1; nt->have_hs=1; nt->last_seen=time(NULL);
     if (ssid_len && !nt->ssid_len) { memcpy(nt->ssid,ssid,ssid_len); nt->ssid_len=ssid_len; }
-    if (freq) { nt->freq=freq; nt->freq_locked=1; }
+    /* The channel the sensor tags onto a handshake is unreliable: sensors hop,
+     * and by the time a full 4-way handshake is captured and reported the board
+     * may be off the AP's channel. Use it only to fill a still-unknown channel,
+     * and never mark it authoritative (freq_locked) — a broadcast-confirmed
+     * channel from a beacon/SEEN always wins. */
+    if (freq && !nt->freq) nt->freq=freq;
     int ni=(int)(nt-nets);
     /* mirror into the live handshake table so try_known_pmks / derive work */
     hs_t *hs=hs_get(bssid,sta);
@@ -695,10 +715,7 @@ static void coordinator_hs(const char *a)
     if (!nt->cracked) {
         if (try_known_pmks(ni)) {           /* stored PMK verified the handshake */
             keyed=1; atomic_store(&keys_changed,1);
-            if (opt.iface && !opt.replay && nt->freq && !atomic_load(&g_pin_freq)) {
-                atomic_store(&g_prompt_freq, nt->freq);
-                snprintf(g_prompt_ssid, sizeof(g_prompt_ssid), "%s", ss);
-            }
+            offer_channel_lock(nt, ss);
         }
         else if (!nt->crack_queued && nt->ssid_len) {
             nt->crack_queued=1;
@@ -749,10 +766,26 @@ static void coordinator_roster(const char *a)
 
 static void coordinator_seen(const char *a)
 {
-    const char *fss=field(a,"ssid");
+    const char *fb=field(a,"bssid"), *fss=field(a,"ssid");
+    uint8_t bssid[6]; int haveb = (fb && unhex(fb,bssid,6)==6);
     uint8_t ssid[32]; int sl=fss?unhex(fss,ssid,32):0; if(sl<0)sl=0;
+    int ch=field_int(a,"ch",0); int freq = ch?wifi_chan_to_freq(ch):0;
     char ss[40]; ssidfmt(ssid,sl,ss);
-    log_add("esp saw \"%s\" ch %d", ss[0]?ss:"<hidden>", field_int(a,"ch",0));
+    /* A SEEN is a beacon/probe the sensor heard while tuned to that channel, so
+     * its channel is authoritative for this BSSID. Record it in the BSSID->
+     * channel map so a later handshake's lock prompt uses it, not the sensor's
+     * (possibly stale) channel at handshake-report time. */
+    if (haveb) {
+        pthread_mutex_lock(&g_lock);
+        net_t *nt=net_get(bssid);
+        if (nt) {
+            nt->from_coordinator=1; nt->last_seen=time(NULL);
+            if (sl && !nt->ssid_len) { memcpy(nt->ssid,ssid,sl); nt->ssid_len=sl; }
+            if (freq) { nt->freq=freq; nt->freq_locked=1; }
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+    log_add("esp saw \"%s\" ch %d", ss[0]?ss:"<hidden>", ch);
 }
 
 static void coordinator_line(char *line)
@@ -1509,8 +1542,12 @@ static void tui_render(void)
                         g_esp[i].mac, g_esp[i].ch, g_esp[i].state[0]?g_esp[i].state:"?", g_esp[i].hs);
         o+=sprintf(out+o," %-.*s\x1b[K\n", cols-1, line); mesh_lines++;
         int pf=atomic_load(&g_prompt_freq);
-        if (pf) o+=sprintf(out+o,"\x1b[1;33;41m LOCK collection onto ch %d (%s)?  press [y]es / [n]o \x1b[0m\x1b[K\n",
-                           freq_to_chan(pf), g_prompt_ssid[0]?g_prompt_ssid:"<hidden>");
+        if (pf) {
+            net_t *pn=net_get(g_prompt_bssid);          /* show the broadcast-confirmed channel */
+            int showf=(pn && pn->freq_locked && pn->freq)?pn->freq:pf;
+            o+=sprintf(out+o,"\x1b[1;33;41m LOCK collection onto ch %d (%s)?  press [y]es / [n]o \x1b[0m\x1b[K\n",
+                       freq_to_chan(showf), g_prompt_ssid[0]?g_prompt_ssid:"<hidden>");
+        }
         else    o+=sprintf(out+o,"\x1b[K\n");
         mesh_lines++;
     }
@@ -1855,9 +1892,16 @@ int main(int argc, char **argv)
                 int pf=atomic_load(&g_prompt_freq);
                 if (c=='q'||c=='Q') g_quit=1;
                 else if (pf && (c=='y'||c=='Y')) {
-                    atomic_store(&g_pin_freq,pf); atomic_store(&g_prompt_freq,0);
-                    if (wifi_set_channel(opt.iface,pf)==0) atomic_store(&g_cur_freq,pf);
-                    log_add("pinned collection to ch %d (coordinator)", freq_to_chan(pf));
+                    /* re-resolve against the broadcast-confirmed channel map in
+                     * case a beacon/SEEN pinned a better channel since the prompt */
+                    int lockf=pf;
+                    pthread_mutex_lock(&g_lock);
+                    net_t *pn=net_get(g_prompt_bssid);
+                    if (pn && pn->freq_locked && pn->freq) lockf=pn->freq;
+                    pthread_mutex_unlock(&g_lock);
+                    atomic_store(&g_pin_freq,lockf); atomic_store(&g_prompt_freq,0);
+                    if (wifi_set_channel(opt.iface,lockf)==0) atomic_store(&g_cur_freq,lockf);
+                    log_add("pinned collection to ch %d (coordinator)", freq_to_chan(lockf));
                 } else if (pf && (c=='n'||c=='N')) {
                     atomic_store(&g_prompt_freq,0); log_add("declined lock to ch %d", freq_to_chan(pf));
                 }
@@ -1910,8 +1954,10 @@ int main(int argc, char **argv)
     printf("decrypted frames written: %llu\n",(unsigned long long)atomic_load(&st_written));
     printf("candidates tried: %llu\n",(unsigned long long)atomic_load(&crack_tried_total));
     for (int i=0;i<n_nets;i++){ char bs[18],ss[40]; macfmt(nets[i].bssid,bs); ssidfmt(nets[i].ssid,nets[i].ssid_len,ss);
-        printf("  %s \"%s\"  %s  beacons=%llu enc=%llu dec=%llu\n", bs, ss[0]?ss:"<hidden>",
-               nets[i].cracked?"CRACKED":nets[i].have_hs?"handshake":"seen",
+        int ch=freq_to_chan(nets[i].freq); char chs[12];
+        if (ch) snprintf(chs,sizeof(chs),"ch%d%s",ch,nets[i].freq_locked?"":"?"); else strcpy(chs,"ch?");
+        printf("  %s \"%s\"  %s  %s  beacons=%llu enc=%llu dec=%llu\n", bs, ss[0]?ss:"<hidden>",
+               nets[i].cracked?"CRACKED":nets[i].have_hs?"handshake":"seen", chs,
                (unsigned long long)nets[i].beacons,
                (unsigned long long)nets[i].enc_frames, (unsigned long long)nets[i].dec_frames);
         if (nets[i].cracked&&nets[i].pass[0]) printf("      passphrase: %s\n", nets[i].pass);
