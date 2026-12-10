@@ -428,6 +428,18 @@ What it does:
   frames are much less likely to be dropped under a busy-air flood — useful when
   a single AP is the target even on a locked channel. The TUI header and the
   exit line show a `filtered=` count.
+* **ESP sensor mesh (`--coordinator DEV`)** — ingest handshakes, channels and SSIDs
+  from a mesh of ESP32 boards that sniff the 2.4 GHz band in parallel (see
+  [`firmware/`](firmware/)). `DEV` is the serial port of the one ESP plugged into
+  the laptop (e.g. `/dev/ttyACM0`); it polls the other boards over I2C and
+  forwards every complete handshake. The collector cracks each handshake (and
+  keys it instantly from a stored PMK when it can), stores it for `--crack`, and
+  shows a **mesh** panel in the TUI: online board count and each board's
+  channel / state / handshake count. When a mesh handshake cracks, the TUI
+  offers to **pin local collection onto that AP's channel** — press `y` to lock
+  (the hopper parks there), `n` to keep hopping. Additive to a live `-i` (or `-r`
+  replay) run. The handshake bytes match the live path exactly, so the same
+  cracking and opportunistic-decryption machinery applies.
 * **TUI** — full-screen live view: per-BSSID SSID, cipher, handshake/key state
   and beacon/encrypted/decrypted counts; a crack-progress line; the alert
   banner; and a scrolling event log. Press `q` to quit (also handles SIGINT).
@@ -437,7 +449,8 @@ bands/channels, then exit), `-i` iface, `-c`/`--channel` (lock channel/freq),
 `--band` (scope hopping), `--dwell` (hop dwell ms), `-b`/`--bssid MAC` (keep
 only these BSSIDs), `-r` pcap, `-W` wordlist dir,
 `--url-decode` (percent-decode wordlist entries), `-w` out dir,
-`-o`/`--raw-out FILE` (save the whole raw encrypted capture), `--strict-channel`
+`-o`/`--raw-out FILE` (save the whole raw encrypted capture),
+`--coordinator DEV` (ingest from an ESP sensor mesh), `--strict-channel`
 (with `-c`, drop off-channel neighbours), `--rotate S`,
 `--patterns-only`, `--no-patterns`, `--store PATH` / `--no-store`, `-j N`,
 `--no-tui`, `--speed X` (replay pacing). See `wifi-collector --help`.

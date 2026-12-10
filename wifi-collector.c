@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <stdarg.h>
 #include <errno.h>
@@ -84,12 +85,35 @@ static struct {
     int   strict_channel;   /* --strict-channel: with -c, drop beacon-confirmed off-channel APs */
     const char *raw_out;    /* -o: write the whole raw (still-encrypted) capture to this pcap */
     uint8_t bssid[32][6]; int n_bssid; /* --bssid: only keep frames involving these BSSIDs */
+    const char *coordinator;   /* --coordinator: serial dev of the USB-connected coordinator ESP */
+    const char *oui_path;      /* --oui: override the OUI vendor database path */
     int   chan_list[128]; int n_chan;  /* --channels: explicit hop set (MHz) */
     double replay_speed;    /* 0 = as fast as possible */
 } opt = { .outdir="wifi-captures", .use_store=1, .threads=0, .rotate_secs=3600,
           .band=WIFI_BAND_ANY, .dwell_ms=250, .replay_speed=0 };
 
 static _Atomic int g_cur_freq;   /* current capture frequency, for the TUI */
+
+/* Per-2.4GHz-channel frame tally (channels 1..13), for the smart-dwell hint we
+ * push to the ESP mesh. Bumped in the frame path, decayed each time it's sent. */
+static _Atomic unsigned g_chan_frames[16];
+static int freq_to_chan(int f);   /* defined later; needed by the frame path */
+
+/* ---- ESP sensor mesh ("coordinator") state ---- */
+#define MAXESP 32
+typedef struct {
+    char     mac[13];        /* 12 hex chars + nul; "" = empty slot */
+    int      ch;             /* channel this node is parked on */
+    char     state[12];      /* "sniff","scan","idle",... (from the node) */
+    unsigned hs;             /* handshakes this node has reported */
+    unsigned up;             /* node uptime seconds (as reported) */
+    time_t   seen;           /* last time we heard from it (local clock) */
+} esp_node;
+static esp_node g_esp[MAXESP]; static int g_nesp;   /* under g_lock */
+static char g_esp_chans[64];                         /* roster's channel summary, under g_lock */
+static _Atomic int g_pin_freq;        /* !=0: hopper/lock pins here (set by the lock prompt) */
+static _Atomic int g_prompt_freq;     /* !=0: TUI is asking whether to pin collection here */
+static char g_prompt_ssid[40];        /* SSID for that prompt, under g_lock */
 
 /* ================================================================== */
 /* shared state (g_lock)                                              */
@@ -105,7 +129,7 @@ typedef struct {
     uint8_t bssid[6];
     uint8_t ssid[32]; int ssid_len;
     uint8_t akm, pairwise, group; int sae;
-    int have_hs, cracked, crack_queued, crack_exhausted, alerted;
+    int have_hs, cracked, crack_queued, crack_exhausted, alerted, from_coordinator;
     uint8_t pmk[32];
     uint64_t beacons, data_frames, enc_frames, dec_frames, crack_tried;
     char pass[64];          /* recovered passphrase, if any */
@@ -193,6 +217,119 @@ static int parse_mac(const char *s, uint8_t out[6])
         return -1;
     for (int i = 0; i < 6; i++) out[i] = (uint8_t)v[i];
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* OUI vendor lookup                                                  */
+/*                                                                    */
+/* The first three bytes of a MAC are the IEEE-assigned OUI. We load a */
+/* vendor table from whatever OUI database the system already ships    */
+/* (no network, no new dependency) into a small open-addressed hash    */
+/* keyed by the 24-bit OUI. Lookups mask off the locally-administered  */
+/* bit (bit 0x02 of the first octet): a registered OUI always has that */
+/* bit clear, so a BSSID with it set — a randomised or virtual/multi-  */
+/* BSSID address — never matches as-is, but clearing it often reveals  */
+/* the real vendor the address was derived from. When that happens we  */
+/* flag the match as locally administered so it reads as a hint, not a */
+/* certainty.                                                          */
+/* ------------------------------------------------------------------ */
+#define OUI_HASH_BITS 18                 /* 262144 slots, ~40k-200k entries */
+#define OUI_HASH_SIZE (1u << OUI_HASH_BITS)
+typedef struct { uint32_t oui; char *name; } oui_ent;   /* oui==0xFFFFFFFF: empty */
+static oui_ent *oui_tab;                 /* NULL until oui_load() succeeds */
+static int      oui_count;
+
+static inline uint32_t oui_hash(uint32_t k)
+{
+    k *= 2654435761u;                    /* Knuth multiplicative */
+    return (k >> (32 - OUI_HASH_BITS)) & (OUI_HASH_SIZE - 1);
+}
+static void oui_put(uint32_t oui, const char *name)
+{
+    uint32_t i = oui_hash(oui);
+    for (;; i = (i + 1) & (OUI_HASH_SIZE - 1)) {
+        if (oui_tab[i].oui == 0xFFFFFFFFu) {         /* empty -> insert */
+            oui_tab[i].oui = oui; oui_tab[i].name = strdup(name);
+            if (oui_tab[i].name) oui_count++;
+            return;
+        }
+        if (oui_tab[i].oui == oui) return;           /* keep first seen */
+    }
+}
+static const char *oui_get(uint32_t oui)
+{
+    if (!oui_tab) return NULL;
+    for (uint32_t i = oui_hash(oui); oui_tab[i].oui != 0xFFFFFFFFu;
+         i = (i + 1) & (OUI_HASH_SIZE - 1))
+        if (oui_tab[i].oui == oui) return oui_tab[i].name;
+    return NULL;
+}
+
+/* Vendor for a MAC, masking the locally-administered bit. Sets *laa to 1 when
+ * that bit was set (so the match came from the de-randomised OUI). NULL if
+ * unknown or no table loaded. */
+static const char *oui_vendor(const uint8_t mac[6], int *laa)
+{
+    if (laa) *laa = (mac[0] & 0x02) ? 1 : 0;
+    uint32_t oui = ((uint32_t)(mac[0] & ~0x02u) << 16) |
+                   ((uint32_t)mac[1] << 8) | mac[2];
+    return oui_get(oui);
+}
+
+/* trim trailing whitespace/newline in place */
+static void rstrip(char *s)
+{
+    size_t n = strlen(s);
+    while (n && (s[n-1]=='\n'||s[n-1]=='\r'||s[n-1]==' '||s[n-1]=='\t')) s[--n]=0;
+}
+
+/* Load the vendor table from the first OUI database found. Understands the
+ * nmap "AABBCC Vendor" format and the IEEE oui.txt "AABBCC   (base 16)\tVendor"
+ * format. Best-effort: on any failure the feature is simply disabled. */
+static void oui_load(void)
+{
+    static const char *paths[] = {
+        "/usr/share/nmap/nmap-mac-prefixes",
+        "/usr/share/ieee-data/oui.txt",
+        "/var/lib/ieee-data/oui.txt",
+        "/usr/share/misc/oui.txt",
+        "/usr/share/hwdata/oui.txt",
+        "/usr/share/wireshark/manuf",
+        NULL
+    };
+    const char *path = NULL; FILE *f = NULL;
+    if (opt.oui_path && *opt.oui_path) { path = opt.oui_path; f = fopen(path, "r"); }
+    for (int i = 0; !f && paths[i]; i++) { path = paths[i]; f = fopen(path, "r"); }
+    if (!f) { log_add("OUI: no vendor database found; BSSID vendor hidden"); return; }
+
+    oui_tab = malloc((size_t)OUI_HASH_SIZE * sizeof(*oui_tab));
+    if (!oui_tab) { fclose(f); return; }
+    for (uint32_t i = 0; i < OUI_HASH_SIZE; i++) { oui_tab[i].oui = 0xFFFFFFFFu; oui_tab[i].name = NULL; }
+
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        /* need 6 hex at the start */
+        int hex = 1;
+        for (int i = 0; i < 6; i++)
+            if (!isxdigit((unsigned char)line[i])) { hex = 0; break; }
+        if (!hex) continue;
+        uint32_t oui = (uint32_t)strtoul((char[]){line[0],line[1],line[2],line[3],line[4],line[5],0}, NULL, 16);
+
+        const char *name = NULL;
+        char *b16 = strstr(line, "(base 16)");
+        if (b16) {                                   /* IEEE oui.txt */
+            name = b16 + 9;
+        } else if (line[6] == ' ' || line[6] == '\t') { /* nmap-style */
+            name = line + 7;
+        } else continue;                              /* e.g. "00-22-72  (hex)" */
+        while (*name == ' ' || *name == '\t') name++;
+        if (!*name) continue;
+        char tmp[256]; snprintf(tmp, sizeof(tmp), "%s", name); rstrip(tmp);
+        if (tmp[0]) oui_put(oui, tmp);
+    }
+    fclose(f);
+    log_add("OUI: loaded %d vendors from %s", oui_count, path);
 }
 
 /* ------------------------------------------------------------------ */
@@ -440,6 +577,12 @@ static void install_pmk_and_keys(int net_idx, const uint8_t pmk[32], const char 
             }
         }
     derive_session_keys(net_idx, pmk);
+    /* a coordinator-sourced network just became crackable on another channel:
+     * offer to pin local collection onto it (answered in the main loop). */
+    if (nt->from_coordinator && opt.iface && !opt.replay && nt->freq && !atomic_load(&g_pin_freq)) {
+        atomic_store(&g_prompt_freq, nt->freq);
+        snprintf(g_prompt_ssid, sizeof(g_prompt_ssid), "%s", ss);
+    }
     pthread_mutex_unlock(&g_lock);
     atomic_store(&keys_changed, 1);
     if (pass) alert_set("CRACKED  \"%s\" (%s)  passphrase: %s", ss, bs, pass);
@@ -467,6 +610,225 @@ static int try_known_pmks(int net_idx)
         }
     }
     return 0;
+}
+
+/* ================================================================== */
+/* ESP sensor mesh ("coordinator"): ingest from the USB coordinator ESP  */
+/* ------------------------------------------------------------------ */
+/* Line protocol (one record per '\n'-terminated line, see            */
+/* firmware/PROTOCOL.md). Binary blobs are lowercase hex; SSIDs are    */
+/* hex so they can hold spaces/arbitrary bytes.                        */
+/*   ROSTER n=<count> chans=<csv>      begin a fresh node snapshot     */
+/*   NODE mac=<hex12> ch=<n> state=<s> hs=<n> up=<secs>                 */
+/*   SEEN bssid=<hex12> ssid=<hex> ch=<n>                              */
+/*   HS bssid=<hex12> sta=<hex12> ssid=<hex> ch=<n> ver=<n>            */
+/*      anonce=<hex64> snonce=<hex64> mic=<hex32> eapol=<hex>          */
+/*   LOG <free text>                                                   */
+/* ================================================================== */
+static int hx1(int c){ if(c>='0'&&c<='9')return c-'0'; c|=0x20; if(c>='a'&&c<='f')return c-'a'+10; return -1; }
+/* decode consecutive hex pairs into out (stops at first non-hex / space);
+ * returns bytes decoded, or -1 if an odd/garbled leading nibble is seen. */
+static int unhex(const char *s, uint8_t *out, int max)
+{
+    int n=0;
+    while (s[0] && s[1] && s[0]!=' ' && n<max) {
+        int a=hx1(s[0]), b=hx1(s[1]);
+        if (a<0||b<0) { return n ? n : -1; }
+        out[n++]=(uint8_t)((a<<4)|b); s+=2;
+    }
+    return n;
+}
+/* find "key=" as a space-delimited token; return pointer to its value */
+static const char *field(const char *line, const char *key)
+{
+    size_t kl=strlen(key);
+    for (const char *p=line; *p; ) {
+        if (!strncmp(p,key,kl) && p[kl]=='=') return p+kl+1;
+        while (*p && *p!=' ') p++;
+        while (*p==' ') p++;
+    }
+    return NULL;
+}
+static int field_int(const char *line, const char *key, int def)
+{
+    const char *v=field(line,key); return v ? atoi(v) : def;
+}
+
+/* HS line: register the handshake, store it, and crack it (or key it from a
+ * stored PMK). Mirrors the live EAPOL path in process_frame(). */
+static void coordinator_hs(const char *a)
+{
+    const char *fb=field(a,"bssid"), *fs=field(a,"sta"), *fss=field(a,"ssid");
+    const char *fan=field(a,"anonce"), *fsn=field(a,"snonce"), *fmic=field(a,"mic"), *feap=field(a,"eapol");
+    if (!fb||!fs||!fan||!fsn||!fmic||!feap) return;
+    uint8_t bssid[6],sta[6],anonce[32],snonce[32],mic[16],ssid[32],eapol[512];
+    if (unhex(fb,bssid,6)!=6 || unhex(fs,sta,6)!=6) return;
+    if (unhex(fan,anonce,32)!=32 || unhex(fsn,snonce,32)!=32 || unhex(fmic,mic,16)!=16) return;
+    int ssid_len = fss ? unhex(fss,ssid,32) : 0; if (ssid_len<0) ssid_len=0;
+    int eapol_len = unhex(feap,eapol,(int)sizeof(eapol)); if (eapol_len<=0) return;
+    int ch  = field_int(a,"ch",0);
+    int ver = field_int(a,"ver",2);
+    int freq = ch ? wifi_chan_to_freq(ch) : 0;
+
+    job_t jb; int enqueue=0, keyed=0; char ss[40], bs[18];
+    pthread_mutex_lock(&g_lock);
+    net_t *nt=net_get(bssid);
+    if (!nt) { pthread_mutex_unlock(&g_lock); return; }
+    nt->from_coordinator=1; nt->have_hs=1; nt->last_seen=time(NULL);
+    if (ssid_len && !nt->ssid_len) { memcpy(nt->ssid,ssid,ssid_len); nt->ssid_len=ssid_len; }
+    if (freq) { nt->freq=freq; nt->freq_locked=1; }
+    int ni=(int)(nt-nets);
+    /* mirror into the live handshake table so try_known_pmks / derive work */
+    hs_t *hs=hs_get(bssid,sta);
+    if (hs && !hs->complete) {
+        memcpy(hs->anonce,anonce,32); hs->have_anonce=1;
+        memcpy(hs->snonce,snonce,32); hs->have_snonce=1;
+        if (!hs->mic_frame) hs->mic_frame=malloc(eapol_len);
+        if (hs->mic_frame) { memcpy(hs->mic_frame,eapol,eapol_len); hs->mic_len=eapol_len;
+                             memcpy(hs->mic,mic,16); hs->have_mic=1; }
+        hs->ver=ver; hs->akm=nt->akm; hs->complete=1;
+    }
+    macfmt(bssid,bs); ssidfmt(nt->ssid,nt->ssid_len,ss);
+    if (opt.use_store && eapol_len<=WD_HS_EAPOL_MAX)
+        wd_store_put_hs(&store, bssid, sta, nt->ssid, nt->ssid_len,
+                        nt->akm, (uint8_t)ver, anonce, snonce, mic, eapol, (uint16_t)eapol_len);
+    if (!nt->cracked) {
+        if (try_known_pmks(ni)) {           /* stored PMK verified the handshake */
+            keyed=1; atomic_store(&keys_changed,1);
+            if (opt.iface && !opt.replay && nt->freq && !atomic_load(&g_pin_freq)) {
+                atomic_store(&g_prompt_freq, nt->freq);
+                snprintf(g_prompt_ssid, sizeof(g_prompt_ssid), "%s", ss);
+            }
+        }
+        else if (!nt->crack_queued && nt->ssid_len) {
+            nt->crack_queued=1;
+            memset(&jb,0,sizeof(jb)); jb.net_idx=ni;
+            memcpy(jb.bssid,bssid,6); memcpy(jb.sta,sta,6);
+            memcpy(jb.anonce,anonce,32); memcpy(jb.snonce,snonce,32); memcpy(jb.mic,mic,16);
+            jb.miclen = (size_t)eapol_len<sizeof(jb.micframe)?(size_t)eapol_len:sizeof(jb.micframe);
+            memcpy(jb.micframe,eapol,jb.miclen);
+            jb.ver=ver; jb.akm=nt->akm;
+            memcpy(jb.ssid,nt->ssid,32); jb.ssid_len=nt->ssid_len;
+            enqueue=1;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    log_add("coordinator: handshake \"%s\" (%s) ch %d", ss[0]?ss:"<hidden>", bs, ch);
+    if (keyed)   alert_set("KEYED \"%s\" from stored PMK (coordinator)", ss[0]?ss:"<hidden>");
+    if (enqueue) enqueue_crack(&jb);
+}
+
+static void coordinator_node(const char *a)
+{
+    const char *fm=field(a,"mac"); if (!fm) return;
+    char mac[13]; int i=0; while (fm[i] && fm[i]!=' ' && i<12){ mac[i]=fm[i]; i++; } mac[i]=0;
+    const char *fst=field(a,"state");
+    pthread_mutex_lock(&g_lock);
+    esp_node *e=NULL;
+    for (int k=0;k<g_nesp;k++) if(!strcmp(g_esp[k].mac,mac)){ e=&g_esp[k]; break; }
+    if (!e && g_nesp<MAXESP) { e=&g_esp[g_nesp++]; memset(e,0,sizeof(*e)); snprintf(e->mac,sizeof(e->mac),"%s",mac); }
+    if (e) {
+        e->ch = field_int(a,"ch",e->ch);
+        e->hs = (unsigned)field_int(a,"hs",(int)e->hs);
+        e->up = (unsigned)field_int(a,"up",(int)e->up);
+        if (fst){ int j=0; while(fst[j]&&fst[j]!=' '&&j<11){ e->state[j]=fst[j]; j++; } e->state[j]=0; }
+        e->seen=time(NULL);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void coordinator_roster(const char *a)
+{
+    const char *fc=field(a,"chans");
+    pthread_mutex_lock(&g_lock);
+    g_nesp=0; memset(g_esp,0,sizeof(g_esp));   /* NODE lines that follow refill it */
+    g_esp_chans[0]=0;
+    if (fc){ int i=0; while(fc[i]&&fc[i]!=' '&&i<63){ g_esp_chans[i]=fc[i]; i++; } g_esp_chans[i]=0; }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void coordinator_seen(const char *a)
+{
+    const char *fss=field(a,"ssid");
+    uint8_t ssid[32]; int sl=fss?unhex(fss,ssid,32):0; if(sl<0)sl=0;
+    char ss[40]; ssidfmt(ssid,sl,ss);
+    log_add("esp saw \"%s\" ch %d", ss[0]?ss:"<hidden>", field_int(a,"ch",0));
+}
+
+static void coordinator_line(char *line)
+{
+    if      (!strncmp(line,"HS ",3))     coordinator_hs(line+3);
+    else if (!strncmp(line,"NODE ",5))   coordinator_node(line+5);
+    else if (!strncmp(line,"ROSTER ",7)) coordinator_roster(line+7);
+    else if (!strncmp(line,"SEEN ",5))   coordinator_seen(line+5);
+    else if (!strncmp(line,"LOG ",4))    log_add("esp: %s", line+4);
+}
+
+/* open the coordinator device; put a real serial port into raw 115200 8N1 */
+static int coordinator_open(const char *path)
+{
+    /* read-write so we can push the per-channel busyness hint (DWELL) down to the
+     * coordinator; fall back to read-only if the device won't open writable. */
+    int fd=open(path, O_RDWR|O_NOCTTY|O_CLOEXEC);
+    if (fd<0) fd=open(path, O_RDONLY|O_NOCTTY|O_CLOEXEC);
+    if (fd<0) return -1;
+    if (isatty(fd)) {
+        struct termios t;
+        if (tcgetattr(fd,&t)==0) {
+            cfmakeraw(&t); cfsetispeed(&t,B115200); cfsetospeed(&t,B115200);
+            t.c_cc[VMIN]=0; t.c_cc[VTIME]=2;   /* 0.2s read timeout */
+            tcsetattr(fd,TCSANOW,&t);
+        }
+    }
+    return fd;
+}
+
+/* push the current per-channel busyness down to the coordinator as a DWELL line
+ * (weights 0..255, channels 1..13), then decay the tally toward a rolling view. */
+static void coordinator_send_dwell(int fd)
+{
+    unsigned cnt[14]; unsigned mx=0;
+    for (int c=1;c<=13;c++){ cnt[c]=atomic_load(&g_chan_frames[c]); if(cnt[c]>mx) mx=cnt[c]; }
+    char line[160]; int o=snprintf(line,sizeof(line),"DWELL ");
+    for (int c=1;c<=13;c++){
+        unsigned w = mx ? (cnt[c]*255u/mx) : 0;
+        o+=snprintf(line+o,sizeof(line)-o,"%s%u", c>1?",":"", w);
+    }
+    o+=snprintf(line+o,sizeof(line)-o,"\n");
+    (void)!write(fd,line,(size_t)o);
+    for (int c=1;c<=13;c++) atomic_store(&g_chan_frames[c], cnt[c]/2);   /* decay */
+}
+
+static void *coordinator_thread(void *arg)
+{
+    (void)arg;
+    int fd=coordinator_open(opt.coordinator);
+    if (fd<0) { log_add("coordinator: cannot open %s: %s", opt.coordinator, strerror(errno)); return NULL; }
+    log_add("coordinator: listening on %s", opt.coordinator);
+    char buf[8192]; size_t len=0; time_t last_dwell=0;
+    while (!g_quit) {
+        time_t now=time(NULL);
+        if (now-last_dwell>=2) { last_dwell=now; coordinator_send_dwell(fd); }
+        struct pollfd pfd={fd,POLLIN,0};
+        int pr=poll(&pfd,1,250);
+        if (pr<=0) continue;
+        ssize_t n=read(fd, buf+len, sizeof(buf)-1-len);
+        if (n<0) { if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK) continue; break; }
+        if (n==0) { struct timespec ts={0,200*1000*1000}; nanosleep(&ts,NULL); continue; }
+        len+=(size_t)n; buf[len]=0;
+        char *start=buf, *nl;
+        while ((nl=memchr(start,'\n',(size_t)((buf+len)-start)))) {
+            *nl=0; char *cr=strchr(start,'\r'); if(cr)*cr=0;
+            if (*start) coordinator_line(start);
+            start=nl+1;
+        }
+        size_t rem=(size_t)((buf+len)-start);
+        memmove(buf,start,rem); len=rem;
+        if (len>=sizeof(buf)-1) len=0;   /* overlong line: resync */
+    }
+    close(fd);
+    log_add("coordinator: stopped");
+    return NULL;
 }
 
 /* ================================================================== */
@@ -608,6 +970,7 @@ static void process_frame(const uint8_t *pkt, uint32_t caplen, int linktype,
      * the capture (so replayed pcaps show it too), else the live tuned freq. */
     int ffreq = dot11_radiotap_freq(linktype, pkt, caplen);
     if (!ffreq) ffreq = atomic_load(&g_cur_freq);
+    { int fc = freq_to_chan(ffreq); if (fc >= 1 && fc <= 13) atomic_fetch_add(&g_chan_frames[fc], 1); }
 
     if (h.type == 0) {                                   /* management */
         if (h.subtype==8||h.subtype==5||h.subtype==0||h.subtype==2) {
@@ -862,6 +1225,16 @@ static void *channel_hopper(void *arg)
     double act[128] = {0};              /* per-channel frames/cycle, smoothed */
     int max_mult = 4;
     for (int i = 0; !g_quit; i++) {
+        /* the coordinator lock prompt may pin us to one channel: stop hopping and
+         * hold there until unpinned. */
+        int pin = atomic_load(&g_pin_freq);
+        if (pin) {
+            if (atomic_load(&g_cur_freq) != pin && wifi_set_channel(opt.iface, pin) == 0)
+                atomic_store(&g_cur_freq, pin);
+            struct timespec th = { 0, 250*1000*1000 };
+            nanosleep(&th, NULL);
+            continue;
+        }
         int idx = i % g_hop_n;
         int f = g_hop_freqs[idx];
         if (wifi_set_channel(opt.iface, f) == 0) atomic_store(&g_cur_freq, f);
@@ -1044,6 +1417,55 @@ static void tui_reorder(void)
     }
 }
 
+/* Two BSSIDs belong to the same physical radio if they look like virtual
+ * BSSIDs of one multi-SSID AP. Two addressing schemes are common, and both
+ * keep the MIDDLE four octets (bytes 1..4) fixed and vary only an end octet:
+ *
+ *   LSB scheme (IEEE "Multiple BSSID" + most vendors): the OUI is preserved and
+ *       the LAST octet varies (the low bits index the SSID); the first octet
+ *       may also gain the locally-administered bit on the virtual ones.
+ *   MSB scheme (UniFi/Ubiquiti): the lower five octets are fixed and the FIRST
+ *       octet varies (stepping it sets the locally-administered bit).
+ *
+ * So: the four middle octets must match, and the pair must differ in at most
+ * one end — either the first octet (ignoring the local-admin bit) matches, or
+ * the last octet matches. Matching four middle octets is a 32-bit anchor, so
+ * unrelated APs are not grouped. */
+static inline int same_radio(const uint8_t a[6], const uint8_t b[6])
+{
+    if (memcmp(a+1, b+1, 3)) return 0;                 /* bytes 1..3 must match */
+    if (a[4] != b[4]) return 0;                        /* byte 4 must match too */
+    return ((a[0] & ~0x02) == (b[0] & ~0x02))          /* LSB scheme: octet0 ~=, octet5 free */
+        || (a[5] == b[5]);                             /* MSB scheme: octet5 =, octet0 free */
+}
+
+/* Resolve the vendor for a radio, seeing through multi-BSSID addressing.
+ * A globally-administered BSSID is trusted directly (mode 0). For a locally-
+ * administered one we first look for a sibling on the same radio that IS
+ * globally administered — that is the real hardware MAC and the authoritative
+ * vendor (mode 2) — which is exactly how UniFi-style first-octet VAPs resolve.
+ * Failing that we fall back to stripping just the local-admin bit (mode 1), and
+ * otherwise give up (mode -1). *base receives the MAC the vendor came from.
+ * Caller holds g_lock (reads the nets table). */
+static const char *bssid_vendor(const uint8_t b[6], int *mode, uint8_t base[6])
+{
+    if (base) memcpy(base, b, 6);
+    if (!(b[0] & 0x02)) {                         /* globally administered */
+        const char *v = oui_vendor(b, NULL);
+        if (mode) *mode = v ? 0 : -1;
+        return v;
+    }
+    for (int i = 0; i < n_nets; i++)              /* same-radio hardware sibling */
+        if (!(nets[i].bssid[0] & 0x02) && same_radio(nets[i].bssid, b)) {
+            const char *sv = oui_vendor(nets[i].bssid, NULL);
+            if (sv) { if (mode) *mode = 2; if (base) memcpy(base, nets[i].bssid, 6); return sv; }
+        }
+    const char *v = oui_vendor(b, NULL);          /* strip just the local bit */
+    if (v) { if (mode) *mode = 1; return v; }
+    if (mode) *mode = -1;
+    return NULL;
+}
+
 static void tui_render(void)
 {
     struct winsize ws; int rows=24,cols=80;
@@ -1077,37 +1499,99 @@ static void tui_render(void)
     o+=sprintf(out+o,"\x1b[1m crack:\x1b[0m %s   tried=%llu  (%.0f/s)  threads=%d  wordfiles=%d\x1b[K\n",
                atomic_load(&crack_running)?"running":"idle", tried, rate, opt.threads, g_nwordfiles);
 
+    int mesh_lines = 0;
+    if (opt.coordinator) {
+        char line[512]; int p=0;
+        p+=snprintf(line+p,sizeof(line)-p,"\x1b[1m mesh:\x1b[0m %d ESP online", g_nesp);
+        if (g_esp_chans[0]) p+=snprintf(line+p,sizeof(line)-p," [chans %s]", g_esp_chans);
+        for (int i=0;i<g_nesp && p<(int)sizeof(line)-32;i++)
+            p+=snprintf(line+p,sizeof(line)-p,"  %s@ch%d/%s(hs%u)",
+                        g_esp[i].mac, g_esp[i].ch, g_esp[i].state[0]?g_esp[i].state:"?", g_esp[i].hs);
+        o+=sprintf(out+o," %-.*s\x1b[K\n", cols-1, line); mesh_lines++;
+        int pf=atomic_load(&g_prompt_freq);
+        if (pf) o+=sprintf(out+o,"\x1b[1;33;41m LOCK collection onto ch %d (%s)?  press [y]es / [n]o \x1b[0m\x1b[K\n",
+                           freq_to_chan(pf), g_prompt_ssid[0]?g_prompt_ssid:"<hidden>");
+        else    o+=sprintf(out+o,"\x1b[K\n");
+        mesh_lines++;
+    }
+
     o+=sprintf(out+o,"\x1b[7m %-17s %-18s %-5s %-6s %-5s %-4s %-3s %8s %8s %8s \x1b[0m\x1b[K\n",
                "BSSID","SSID","CH","FREQ","CIPH","HS","KEY","BEACON","ENC","DEC");
-    int table_rows = rows - 10; if (table_rows<3) table_rows=3;
+    int oui_on = (oui_tab != NULL);
+    int table_rows = rows - 10 - mesh_lines; if (table_rows<2) table_rows=2;
     tui_reorder();
-    int shown=0;
-    for (int oi=0;oi<tui_order_n && shown<table_rows;oi++) {
-        net_t *nt=&nets[tui_order[oi]];
-        if (net_off_channel(nt)) continue;               /* --strict-channel: hidden */
-        char bs[18],ss[40]; macfmt(nt->bssid,bs); ssidfmt(nt->ssid,nt->ssid_len,ss);
-        const char *ci = nt->sae?"SAE":nt->pairwise==4?"CCMP":nt->pairwise==2?"TKIP":"?";
-        /* colour codes must sit OUTSIDE the width field, else printf counts the
-         * invisible escape bytes toward the column width and misaligns it. */
-        const char *kcol, *ktxt;
-        if (nt->cracked)              { kcol="\x1b[32m"; ktxt="YES"; }
-        else if (nt->crack_exhausted) { kcol="\x1b[31m"; ktxt="NO!"; }
-        else if (nt->have_hs)         { kcol="\x1b[33m"; ktxt="..."; }
-        else                          { kcol="";         ktxt="-";   }
-        /* [n] = channel came from the AP's beacon (authoritative); bare n = a
-         * best-effort guess from the frame/tuned frequency. */
-        char chs[8]; int ch=freq_to_chan(nt->freq);
-        if (ch && nt->freq_locked) snprintf(chs,sizeof(chs),"[%d]",ch);
-        else if (ch)               snprintf(chs,sizeof(chs),"%d",ch);
-        else                       strcpy(chs,"-");
-        char frs[8]; if (nt->freq) snprintf(frs,sizeof(frs),"%d",nt->freq); else strcpy(frs,"-");
-        o+=sprintf(out+o," %-17s %-18.18s %-5s %-6s %-5s %-4s %s%-3s\x1b[0m %8llu %8llu %8llu \x1b[K\n",
-                   bs, ss[0]?ss:"<hidden>", chs, frs, ci, nt->have_hs?"yes":"-", kcol, ktxt,
-                   (unsigned long long)nt->beacons,(unsigned long long)nt->enc_frames,(unsigned long long)nt->dec_frames);
-        shown++;
+
+    /* Cluster the activity-ordered rows by radio: whenever we take a row, pull
+     * in every later row sharing its low 40 bits, so all SSIDs of one AP sit
+     * together. The group keeps the rank of its most-active member, and members
+     * stay in activity order within it. One vendor line is printed per group. */
+    int disp[MAXNET], ndisp=0; char taken[MAXNET]; memset(taken,0,tui_order_n);
+    for (int a=0;a<tui_order_n;a++) {
+        if (taken[a]) continue;
+        disp[ndisp++]=tui_order[a]; taken[a]=1;
+        for (int b=a+1;b<tui_order_n;b++)
+            if (!taken[b] && same_radio(nets[tui_order[a]].bssid, nets[tui_order[b]].bssid)) {
+                disp[ndisp++]=tui_order[b]; taken[b]=1;
+            }
+    }
+
+    int tlines=0;
+    for (int di=0; di<ndisp && tlines<table_rows; ) {
+        /* a group is a maximal run of same-radio rows in disp[] */
+        int gstart=di, gend=di;
+        while (gend+1<ndisp && same_radio(nets[disp[gstart]].bssid, nets[disp[gend+1]].bssid)) gend++;
+        int shown_in_group=0;
+
+        for (int k=gstart; k<=gend && tlines<table_rows; k++) {
+            net_t *nt=&nets[disp[k]];
+            if (net_off_channel(nt)) continue;           /* --strict-channel: hidden */
+            char bs[18],ss[40]; macfmt(nt->bssid,bs); ssidfmt(nt->ssid,nt->ssid_len,ss);
+            const char *ci = nt->sae?"SAE":nt->pairwise==4?"CCMP":nt->pairwise==2?"TKIP":"?";
+            /* colour codes must sit OUTSIDE the width field, else printf counts the
+             * invisible escape bytes toward the column width and misaligns it. */
+            const char *kcol, *ktxt;
+            if (nt->cracked)              { kcol="\x1b[32m"; ktxt="YES"; }
+            else if (nt->crack_exhausted) { kcol="\x1b[31m"; ktxt="NO!"; }
+            else if (nt->have_hs)         { kcol="\x1b[33m"; ktxt="..."; }
+            else                          { kcol="";         ktxt="-";   }
+            /* [n] = channel came from the AP's beacon (authoritative); bare n = a
+             * best-effort guess from the frame/tuned frequency. */
+            char chs[8]; int ch=freq_to_chan(nt->freq);
+            if (ch && nt->freq_locked) snprintf(chs,sizeof(chs),"[%d]",ch);
+            else if (ch)               snprintf(chs,sizeof(chs),"%d",ch);
+            else                       strcpy(chs,"-");
+            char frs[8]; if (nt->freq) snprintf(frs,sizeof(frs),"%d",nt->freq); else strcpy(frs,"-");
+            o+=sprintf(out+o," %-17s %-18.18s %-5s %-6s %-5s %-4s %s%-3s\x1b[0m %8llu %8llu %8llu \x1b[K\n",
+                       bs, ss[0]?ss:"<hidden>", chs, frs, ci, nt->have_hs?"yes":"-", kcol, ktxt,
+                       (unsigned long long)nt->beacons,(unsigned long long)nt->enc_frames,(unsigned long long)nt->dec_frames);
+            tlines++; shown_in_group++;
+        }
+
+        if (oui_on && shown_in_group>0 && tlines<table_rows) {
+            uint8_t base[6]; int mode;
+            const char *v = bssid_vendor(nets[disp[gstart]].bssid, &mode, base);
+            char suffix[80]="";
+            if (shown_in_group>1)
+                snprintf(suffix,sizeof(suffix)," \x1b[0m\x1b[2;36m\xC2\xB7 %d SSIDs on one radio (%02x:%02x:%02x:%02x:%02x:%02x)\x1b[0m",
+                         shown_in_group, base[0],base[1],base[2],base[3],base[4],base[5]);
+            if (v && mode==2)          /* vendor inherited from the primary BSSID */
+                o+=sprintf(out+o,"   \x1b[2m\xE2\x86\xB3 %.40s\x1b[0m%s\x1b[K\n", v, suffix);
+            else if (v && mode==1)     /* de-randomised by clearing the local bit */
+                o+=sprintf(out+o,"   \x1b[2m\xE2\x86\xB3 %.40s\x1b[0m \x1b[33m(locally administered)\x1b[0m%s\x1b[K\n", v, suffix);
+            else if (v)                /* direct, globally-administered OUI */
+                o+=sprintf(out+o,"   \x1b[2m\xE2\x86\xB3 %.40s\x1b[0m%s\x1b[K\n", v, suffix);
+            else if (nets[disp[gstart]].bssid[0] & 0x02)
+                o+=sprintf(out+o,"   \x1b[2m\xE2\x86\xB3 locally administered / randomised (%02x:%02x:%02x)\x1b[0m%s\x1b[K\n",
+                           nets[disp[gstart]].bssid[0],nets[disp[gstart]].bssid[1],nets[disp[gstart]].bssid[2], suffix);
+            else
+                o+=sprintf(out+o,"   \x1b[2m\xE2\x86\xB3 unknown vendor (%02x:%02x:%02x)\x1b[0m%s\x1b[K\n",
+                           nets[disp[gstart]].bssid[0],nets[disp[gstart]].bssid[1],nets[disp[gstart]].bssid[2], suffix);
+            tlines++;
+        }
+        di=gend+1;
     }
     o+=sprintf(out+o,"\x1b[K\n\x1b[1m recent:\x1b[0m\x1b[K\n");
-    int logrows = rows - 10 - shown - 2; if (logrows<1) logrows=1; if (logrows>8) logrows=8;
+    int logrows = rows - 10 - mesh_lines - tlines - 2; if (logrows<1) logrows=1; if (logrows>8) logrows=8;
     for (int i=0;i<logrows;i++) {
         int idx = log_head-1-i; if (idx<0) idx+=MAXLOG;
         if (i>=log_count) { o+=sprintf(out+o,"\x1b[K\n"); continue; }
@@ -1211,10 +1695,15 @@ static void usage(FILE*o){ fprintf(o,
 "  -w DIR           output directory for decrypted pcaps (default wifi-captures)\n"
 "  -o, --raw-out FILE  also save the whole raw (still-encrypted) capture to this\n"
 "                   pcap, to decrypt later with `wifi-decrypt`\n"
+"  --coordinator DEV   ingest EAPOL/channel/SSID from an ESP sensor mesh on serial\n"
+"                   DEV (e.g. /dev/ttyACM0); auto-cracks and can lock onto the\n"
+"                   AP's channel (see firmware/)\n"
 "      --rotate S   rotate the output pcap every S seconds (default 3600)\n"
 "      --patterns-only   only try the built-in common-password patterns\n"
 "      --no-patterns     skip the built-in patterns, use wordlists only\n"
 "      --url-decode      percent-decode wordlist entries (e.g. 'spud3%%20')\n"
+"      --oui PATH   OUI vendor database to resolve BSSID vendors (default: auto-\n"
+"                   detect nmap/ieee-data; masks the locally-administered bit)\n"
 "      --store PATH / --no-store   shared key store (default ~/.wifi-decrypt/keystore)\n"
 "  -j N             cracker threads (default: all cores)\n"
 "      --no-tui     plain line log instead of the full-screen TUI\n"
@@ -1255,6 +1744,8 @@ int main(int argc, char **argv)
             for(char*tok=strtok(tmp,",");tok&&opt.n_chan<128;tok=strtok(NULL,",")){
                 int f=wifi_chan_to_freq(atoi(tok)); if(f) opt.chan_list[opt.n_chan++]=f;
                 else { fprintf(stderr,"--channels: bad channel/freq '%s'\n",tok); return 2; } } }
+        else if(!strcmp(a,"--coordinator")) opt.coordinator=NX();
+        else if(!strcmp(a,"--oui")) opt.oui_path=NX();
         else if(!strcmp(a,"--store")) opt.store_path=NX();
         else if(!strcmp(a,"--no-store")) opt.use_store=0;
         else if(!strcmp(a,"-j")||!strcmp(a,"--threads")) opt.threads=atoi(NX());
@@ -1285,6 +1776,7 @@ int main(int argc, char **argv)
         log_add("key store: disabled (--no-store)");
     }
     seed_from_store();
+    oui_load();
     load_wordfiles();
     if (!opt.wordlist_dir && !opt.patterns_only)
         log_add("no -W wordlist dir: only built-in patterns will be tried");
@@ -1346,11 +1838,12 @@ int main(int argc, char **argv)
     }
 
     /* threads: 1 capture + 1 processor + N crackers (+ hopper) (+ TUI on main) */
-    pthread_t cap_th, proc_th, hop_th, *crk=malloc(sizeof(pthread_t)*opt.threads);
+    pthread_t cap_th, proc_th, hop_th, dir_th, *crk=malloc(sizeof(pthread_t)*opt.threads);
     pthread_create(&proc_th,NULL,processor,NULL);
     for (int i=0;i<opt.threads;i++) pthread_create(&crk[i],NULL,crack_worker,NULL);
     pthread_create(&cap_th,NULL, opt.replay?capture_replay:capture_live, NULL);
     if (do_hop) pthread_create(&hop_th,NULL,channel_hopper,NULL);
+    if (opt.coordinator) pthread_create(&dir_th,NULL,coordinator_thread,NULL);
 
     if (!opt.no_tui) tui_start();
     /* main loop: render TUI + poll 'q' */
@@ -1358,7 +1851,17 @@ int main(int argc, char **argv)
         if (!opt.no_tui) {
             tui_render();
             struct pollfd pfd={0,POLLIN,0};
-            if (poll(&pfd,1,250)>0 && (pfd.revents&POLLIN)) { char c; if(read(0,&c,1)==1 && (c=='q'||c=='Q')) g_quit=1; }
+            if (poll(&pfd,1,250)>0 && (pfd.revents&POLLIN)) { char c; if (read(0,&c,1)==1) {
+                int pf=atomic_load(&g_prompt_freq);
+                if (c=='q'||c=='Q') g_quit=1;
+                else if (pf && (c=='y'||c=='Y')) {
+                    atomic_store(&g_pin_freq,pf); atomic_store(&g_prompt_freq,0);
+                    if (wifi_set_channel(opt.iface,pf)==0) atomic_store(&g_cur_freq,pf);
+                    log_add("pinned collection to ch %d (coordinator)", freq_to_chan(pf));
+                } else if (pf && (c=='n'||c=='N')) {
+                    atomic_store(&g_prompt_freq,0); log_add("declined lock to ch %d", freq_to_chan(pf));
+                }
+            } }
         } else {
             struct timespec t={0,250*1000000}; nanosleep(&t,NULL);
         }
@@ -1375,6 +1878,7 @@ int main(int argc, char **argv)
     g_quit=1;
     on_sig(0);
     if (do_hop) pthread_join(hop_th,NULL);
+    if (opt.coordinator) pthread_join(dir_th,NULL);
     pthread_join(cap_th,NULL);
     pthread_mutex_lock(&r_lock); capture_done=1; pthread_cond_broadcast(&r_ne); pthread_mutex_unlock(&r_lock);
     pthread_join(proc_th,NULL);

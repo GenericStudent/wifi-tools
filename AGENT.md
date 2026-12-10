@@ -64,6 +64,7 @@ make clean
 | `store.{c,h}` | binary key store (CRC32, fixed records): NET/PMK/PTK/GTK + harvested handshakes |
 | `crack.{c,h}` | hashcat-style rule engine, mask generator, thread-safe candidate pipeline, percent-decode |
 | `netlink80211.{c,h}` | nl80211 generic-netlink client: list interfaces, monitor mode, set/list channels |
+| `firmware/` | ESP32-C3 sensor-mesh firmware (PlatformIO/Arduino): promiscuous EAPOL sniff, I2C mesh, serves `wifi-collector --coordinator`. Not part of the C build; see `firmware/PROTOCOL.md` |
 
 `COMMON = crypto.c store.c dot11.c`. `wifi-decrypt` also links `crack.c`;
 `wifi-collector` links `netlink80211.c` + `crack.c` (the latter for the shared
@@ -154,6 +155,21 @@ when you add a file.
   capturing more. A frame matches if a target BSSID equals any of addr1/2/3, so
   beacons, to/from-AP data and the EAPOL handshake are all kept. Dropped frames
   bump `st_filtered`, shown in the TUI/exit stats only when a filter is set.
+- **Collector `--coordinator DEV` (ESP sensor mesh)**: a reader thread
+  (`coordinator_thread`) opens `DEV` (raw 115200 if it's a tty, plain read if a
+  file/FIFO — handy for tests), splits on `\n`, and parses the line protocol in
+  `firmware/PROTOCOL.md` (`ROSTER`/`NODE`/`SEEN`/`HS`/`LOG`; hex blobs, hex
+  SSIDs). `coordinator_hs()` mirrors the live EAPOL path exactly: it fills `net_get`
+  + `hs_get`, stores via `wd_store_put_hs`, then `try_known_pmks` or
+  `enqueue_crack`. `net_t.from_coordinator` marks these nets. When one cracks (via
+  the crack worker's `install_pmk_and_keys`, or inline on a stored-PMK hit) and a
+  live `-i` is running, it raises `g_prompt_freq`/`g_prompt_ssid`; the main loop's
+  `y`/`n` sets `g_pin_freq`, and `channel_hopper` parks on that freq while pinned
+  (ignored under `-r`). The `eapol` field is the M2 packet **with its MIC
+  zeroed** (same contract as `wd_store_put_hs`). All ESP/prompt state is under
+  `g_lock` except the three `_Atomic int` freq flags. Test with a FIFO/file feed;
+  `scratchpad/gen_hs.c` extracts a real `HS` line from a pcap via the dot11
+  parser.
 
 ## TUI / threading conventions
 
